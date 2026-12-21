@@ -22,6 +22,7 @@ struct RiptideMacOSDriverCLI {
                 printJSON(report)
             } else {
                 print("Accessibility:    \(report.accessibility ? "GRANTED" : "MISSING")")
+                print("Post Event:       \(report.postEvent ? "GRANTED" : "MISSING")")
                 print("Screen Recording: \(report.screenRecording ? "GRANTED" : "MISSING")")
                 if !report.guidance.isEmpty {
                     print("")

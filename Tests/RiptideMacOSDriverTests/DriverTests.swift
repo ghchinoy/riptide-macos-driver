@@ -7,7 +7,7 @@ import Testing
 @testable import RiptideMacOSDriverCore
 
 private final class MockBackend: DriverBackend, @unchecked Sendable {
-    var permissions = PermissionsReport(accessibility: true, screenRecording: true, guidance: [])
+    var permissions = PermissionsReport(accessibility: true, postEvent: true, screenRecording: true, guidance: [])
     var windows: [WindowInfo] = [
         WindowInfo(
             windowID: 101,

@@ -7,6 +7,7 @@ import Foundation
 
 public enum InputError: Error, LocalizedError, Sendable {
     case accessibilityDenied
+    case postEventDenied
     case missingArgument(String)
     case unsupportedAction(String)
     case unknownKey(String)
@@ -15,7 +16,9 @@ public enum InputError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .accessibilityDenied:
-            return "Accessibility permission is not granted. Enable Accessibility in System Settings -> Privacy & Security -> Accessibility for the terminal running riptide (e.g. Rex / Terminal) or RiptideMacOSDriver.app, then retry."
+            return "Accessibility permission is not granted. Enable Accessibility in System Settings -> Privacy & Security -> Accessibility for the terminal running riptide (e.g. /Applications/Rex.app) or RiptideMacOSDriver.app, then retry."
+        case .postEventDenied:
+            return "macOS CGEvent Post Event access is denied (CGPreflightPostEventAccess=false). Toggle Accessibility off and back on for your terminal (/Applications/Rex.app) and RiptideMacOSDriver.app in System Settings -> Privacy & Security -> Accessibility, then restart the terminal."
         case .missingArgument(let name):
             return "Missing required argument: \(name)"
         case .unsupportedAction(let action):
@@ -129,49 +132,69 @@ public enum InputController {
         try await WindowManager.activateProcess(pid: window.pid, windowTitle: window.title)
         try await Task.sleep(for: .milliseconds(60))
 
+        let canPostEvents = CGPreflightPostEventAccess()
+
         let result: String
         switch action.lowercased() {
         case "click", "left_click":
             let pt = try point(args: args, window: window)
-            try await postClick(at: pt, button: .left, count: 1)
-            result = "clicked (\(Int(pt.x)), \(Int(pt.y)))"
+            // Prefer native AXPress when clicking standard macOS controls without
+            // Post Event access (works even in background without hijacking cursor).
+            if !canPostEvents {
+                if let pressed = tryAXPress(pid: window.pid, screenPoint: pt) {
+                    result = "ax_pressed \(pressed) at (\(Int(pt.x)), \(Int(pt.y)))"
+                } else {
+                    throw InputError.postEventDenied
+                }
+            } else {
+                try await postClick(at: pt, button: .left, count: 1)
+                result = "clicked (\(Int(pt.x)), \(Int(pt.y)))"
+            }
 
         case "double_click":
+            guard canPostEvents else { throw InputError.postEventDenied }
             let pt = try point(args: args, window: window)
             try await postClick(at: pt, button: .left, count: 2)
             result = "double_clicked (\(Int(pt.x)), \(Int(pt.y)))"
 
         case "triple_click":
+            guard canPostEvents else { throw InputError.postEventDenied }
             let pt = try point(args: args, window: window)
             try await postClick(at: pt, button: .left, count: 3)
             result = "triple_clicked (\(Int(pt.x)), \(Int(pt.y)))"
 
         case "right_click":
+            guard canPostEvents else { throw InputError.postEventDenied }
             let pt = try point(args: args, window: window)
             try await postClick(at: pt, button: .right, count: 1)
             result = "right_clicked (\(Int(pt.x)), \(Int(pt.y)))"
 
         case "middle_click":
+            guard canPostEvents else { throw InputError.postEventDenied }
             let pt = try point(args: args, window: window)
             try await postClick(at: pt, button: .center, count: 1)
             result = "middle_clicked (\(Int(pt.x)), \(Int(pt.y)))"
 
         case "mouse_down":
+            guard canPostEvents else { throw InputError.postEventDenied }
             let pt = try point(args: args, window: window)
             try postMouse(type: .leftMouseDown, at: pt, button: .left, clickCount: 1)
             result = "mouse_down (\(Int(pt.x)), \(Int(pt.y)))"
 
         case "mouse_up":
+            guard canPostEvents else { throw InputError.postEventDenied }
             let pt = try point(args: args, window: window)
             try postMouse(type: .leftMouseUp, at: pt, button: .left, clickCount: 1)
             result = "mouse_up (\(Int(pt.x)), \(Int(pt.y)))"
 
         case "move", "hover":
+            guard canPostEvents else { throw InputError.postEventDenied }
             let pt = try point(args: args, window: window)
             try postMouse(type: .mouseMoved, at: pt, button: .left, clickCount: 0)
             result = "moved (\(Int(pt.x)), \(Int(pt.y)))"
 
         case "drag_and_drop", "left_click_drag":
+            guard canPostEvents else { throw InputError.postEventDenied }
             guard let sx = args["start_x"]?.doubleValue,
                   let sy = args["start_y"]?.doubleValue,
                   let ex = args["end_x"]?.doubleValue,
@@ -184,6 +207,7 @@ public enum InputController {
             result = "dragged (\(Int(start.x)), \(Int(start.y))) -> (\(Int(end.x)), \(Int(end.y)))"
 
         case "type", "type_text":
+            guard canPostEvents else { throw InputError.postEventDenied }
             guard let text = args["text"]?.stringValue else {
                 throw InputError.missingArgument("text")
             }
@@ -194,6 +218,7 @@ public enum InputController {
             result = "typed \(text.count) char(s)"
 
         case "press_key", "press_keys":
+            guard canPostEvents else { throw InputError.postEventDenied }
             if let key = args["key"]?.stringValue {
                 let chord = try KeyMap.parseChord(keys: key.split(separator: "+").map(String.init))
                 try await postKeyChord(chord)
@@ -210,6 +235,7 @@ public enum InputController {
             }
 
         case "key_down":
+            guard canPostEvents else { throw InputError.postEventDenied }
             guard let key = args["key"]?.stringValue, let code = KeyMap.keyCode(for: key) else {
                 throw InputError.missingArgument("key")
             }
@@ -217,6 +243,7 @@ public enum InputController {
             result = "key_down \(key)"
 
         case "key_up":
+            guard canPostEvents else { throw InputError.postEventDenied }
             guard let key = args["key"]?.stringValue, let code = KeyMap.keyCode(for: key) else {
                 throw InputError.missingArgument("key")
             }
@@ -224,6 +251,7 @@ public enum InputController {
             result = "key_up \(key)"
 
         case "hotkey", "key_combination":
+            guard canPostEvents else { throw InputError.postEventDenied }
             let keys: [String]
             if let arr = args["keys"]?.stringArrayValue, !arr.isEmpty {
                 keys = arr
@@ -237,6 +265,7 @@ public enum InputController {
             result = "hotkey \(keys.joined(separator: "+"))"
 
         case "scroll":
+            guard canPostEvents else { throw InputError.postEventDenied }
             let pt = (try? point(args: args, window: window))
                 ?? window.toScreenPoint(localX: window.width / 2, localY: window.height / 2)
             let dir = (args["direction"]?.stringValue ?? "down").lowercased()
@@ -261,6 +290,45 @@ public enum InputController {
         // Allow AppKit/SwiftUI to process the event and repaint before observe_window captures.
         try await Task.sleep(for: .milliseconds(140))
         return result
+    }
+
+    /// Attempts a direct Accessibility `AXPress` at `screenPoint` on `pid`
+    /// (walking up to 3 parent nodes if the leaf element is a static label inside a button).
+    private static func tryAXPress(pid: Int32, screenPoint: CGPoint) -> String? {
+        let appElement = AXUIElementCreateApplication(pid)
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(appElement, Float(screenPoint.x), Float(screenPoint.y), &hitRef) == .success,
+              var current = hitRef else {
+            return nil
+        }
+
+        for _ in 0..<4 {
+            var actionsRef: CFArray?
+            if AXUIElementCopyActionNames(current, &actionsRef) == .success,
+               let actions = actionsRef as? [String],
+               actions.contains(kAXPressAction as String) {
+                if AXUIElementPerformAction(current, kAXPressAction as CFString) == .success {
+                    var labelRef: CFTypeRef?
+                    var label = "AXElement"
+                    if AXUIElementCopyAttributeValue(current, kAXDescriptionAttribute as CFString, &labelRef) == .success,
+                       let s = labelRef as? String, !s.isEmpty {
+                        label = s
+                    } else if AXUIElementCopyAttributeValue(current, kAXTitleAttribute as CFString, &labelRef) == .success,
+                              let s = labelRef as? String, !s.isEmpty {
+                        label = s
+                    }
+                    return label
+                }
+            }
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let parentRef,
+                  CFGetTypeID(parentRef) == AXUIElementGetTypeID() else {
+                break
+            }
+            current = (parentRef as! AXUIElement)
+        }
+        return nil
     }
 
     private static func point(args: [String: JSONValue], window: WindowInfo) throws -> CGPoint {
