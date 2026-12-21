@@ -15,7 +15,7 @@ public enum InputError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .accessibilityDenied:
-            return "Accessibility permission is not granted. Enable it in System Settings -> Privacy & Security -> Accessibility."
+            return "Accessibility permission is not granted. Enable Accessibility in System Settings -> Privacy & Security -> Accessibility for the terminal running riptide (e.g. Rex / Terminal) or RiptideMacOSDriver.app, then retry."
         case .missingArgument(let name):
             return "Missing required argument: \(name)"
         case .unsupportedAction(let action):

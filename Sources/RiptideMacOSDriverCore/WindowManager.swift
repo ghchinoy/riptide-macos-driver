@@ -206,6 +206,38 @@ public enum WindowManager {
         throw WindowManagerError.windowNotFound("no visible application windows")
     }
 
+    /// Launches an application by bundle ID (e.g. `com.apple.calculator`) or
+    /// display name (e.g. `Calculator`) using `/usr/bin/open` and waits up to
+    /// `timeout` seconds for a visible window to appear.
+    public static func launchAndWaitForWindow(
+        appQuery: String,
+        timeout: TimeInterval = 5.0
+    ) async throws -> WindowInfo {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        // Bundle IDs contain dots and no spaces (e.g. com.apple.calculator).
+        if appQuery.contains(".") && !appQuery.contains(" ") {
+            proc.arguments = ["-b", appQuery]
+        } else {
+            proc.arguments = ["-a", appQuery]
+        }
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try proc.run()
+        proc.waitUntilExit()
+
+        let selector = WindowSelector(app: appQuery)
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let windows = listWindows()
+            if let found = try? selectWindow(from: windows, selector: selector) {
+                return found
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        throw WindowManagerError.windowNotFound("app=\(appQuery) (launched but no visible window appeared within \(Int(timeout))s)")
+    }
+
     /// Activates the target process and verifies it is still running.
     @discardableResult
     public static func activateProcess(pid: Int32) throws -> Bool {

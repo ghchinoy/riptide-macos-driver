@@ -37,7 +37,13 @@ public struct LiveMacOSBackend: DriverBackend {
 
     public func observeWindow(selector: WindowSelector, includeAXT: Bool) async throws -> ObservationResult {
         let windows = WindowManager.listWindows()
-        let window = try WindowManager.selectWindow(from: windows, selector: selector)
+        let window: WindowInfo
+        do {
+            window = try WindowManager.selectWindow(from: windows, selector: selector)
+        } catch WindowManagerError.windowNotFound where selector.app != nil {
+            // Auto-launch target app when --target-app is not open yet.
+            window = try await WindowManager.launchAndWaitForWindow(appQuery: selector.app!)
+        }
         let png = try await ScreenCapture.captureWindowPNG(window: window)
         let ax = includeAXT ? AXTreeExtractor.extract(for: window) : nil
         return ObservationResult(window: window, pngData: png, axTree: ax)
