@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0
 
 import AppKit
+import ApplicationServices
 import CoreGraphics
 import Foundation
 
@@ -238,15 +239,50 @@ public enum WindowManager {
         throw WindowManagerError.windowNotFound("app=\(appQuery) (launched but no visible window appeared within \(Int(timeout))s)")
     }
 
-    /// Activates the target process and verifies it is still running.
+    /// Activates the target process and raises its window reliably across macOS
+    /// 14+ cooperative-activation boundaries using AXFrontmost + AXRaise.
     @discardableResult
-    public static func activateProcess(pid: Int32) throws -> Bool {
+    public static func activateProcess(pid: Int32, windowTitle: String = "") async throws -> Bool {
         guard let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated else {
             throw WindowManagerError.processExited(pid)
         }
-        if running.isActive {
-            return true
+
+        // 1. Raise via Accessibility (works from CLI/LSUIElement helpers when
+        //    NSRunningApplication.activate() is ignored by macOS 14+ cooperative activation).
+        if AXIsProcessTrusted() {
+            let appElement = AXUIElementCreateApplication(pid)
+            AXUIElementSetAttributeValue(appElement, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+
+            var windowsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+               let axWindows = windowsRef as? [AXUIElement], !axWindows.isEmpty {
+                let targetWin: AXUIElement
+                if !windowTitle.isEmpty,
+                   let match = axWindows.first(where: { win in
+                       var titleRef: CFTypeRef?
+                       return AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success
+                           && (titleRef as? String) == windowTitle
+                   }) {
+                    targetWin = match
+                } else {
+                    targetWin = axWindows[0]
+                }
+                AXUIElementSetAttributeValue(targetWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                AXUIElementPerformAction(targetWin, kAXRaiseAction as CFString)
+            }
         }
-        return running.activate()
+
+        // 2. Also request standard AppKit activation.
+        _ = running.activate(options: [.activateAllWindows])
+
+        // 3. Wait briefly until WindowServer confirms the target PID is frontmost.
+        let deadline = Date().addingTimeInterval(0.4)
+        while Date() < deadline {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+                return true
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        return running.isActive
     }
 }
