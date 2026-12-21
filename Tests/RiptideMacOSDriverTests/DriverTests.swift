@@ -1,0 +1,178 @@
+// Copyright 2026 Google LLC
+// Licensed under the Apache License, Version 2.0
+
+import CoreGraphics
+import Foundation
+import Testing
+@testable import RiptideMacOSDriverCore
+
+private final class MockBackend: DriverBackend, @unchecked Sendable {
+    var permissions = PermissionsReport(accessibility: true, screenRecording: true, guidance: [])
+    var windows: [WindowInfo] = [
+        WindowInfo(
+            windowID: 101,
+            pid: 5001,
+            app: "Elvish",
+            bundleID: "com.ghchinoy.elvish",
+            title: "Elvish Studio",
+            x: 100,
+            y: 50,
+            width: 1200,
+            height: 800,
+            isFrontmost: false
+        ),
+        WindowInfo(
+            windowID: 202,
+            pid: 5002,
+            app: "Calculator",
+            bundleID: "com.apple.calculator",
+            title: "Calculator",
+            x: 300,
+            y: 200,
+            width: 400,
+            height: 500,
+            isFrontmost: true
+        ),
+    ]
+
+    var lastActSelector: WindowSelector?
+    var lastAction: String?
+    var lastArgs: [String: JSONValue]?
+
+    func checkPermissions(prompt: Bool) -> PermissionsReport {
+        permissions
+    }
+
+    func listWindows() -> [WindowInfo] {
+        windows
+    }
+
+    func observeWindow(selector: WindowSelector, includeAXT: Bool) async throws -> ObservationResult {
+        let win = try WindowManager.selectWindow(from: windows, selector: selector)
+        let ax: [AXNode]? = includeAXT ? [
+            AXNode(role: "AXButton", title: "Run", frame: AXFrame(x: 20, y: 30, width: 80, height: 32)),
+        ] : nil
+        return ObservationResult(window: win, pngData: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A]), axTree: ax)
+    }
+
+    func actWindow(selector: WindowSelector, action: String, args: [String: JSONValue]) async throws -> (window: WindowInfo, message: String) {
+        let win = try WindowManager.selectWindow(from: windows, selector: selector)
+        lastActSelector = selector
+        lastAction = action
+        lastArgs = args
+        return (win, "executed \(action)")
+    }
+}
+
+@Suite("WindowManager & Coordinate Conversion")
+struct WindowManagerTests {
+    let sampleWindows: [WindowInfo] = [
+        WindowInfo(windowID: 1, pid: 10, app: "Elvish", bundleID: "com.ghchinoy.elvish", title: "Toolbar", x: 10, y: 10, width: 200, height: 100, isFrontmost: false),
+        WindowInfo(windowID: 2, pid: 10, app: "Elvish", bundleID: "com.ghchinoy.elvish", title: "Main Workspace", x: 100, y: 80, width: 1200, height: 800, isFrontmost: false),
+        WindowInfo(windowID: 3, pid: 20, app: "Notes", bundleID: "com.apple.Notes", title: "Daily", x: 400, y: 120, width: 600, height: 500, isFrontmost: true),
+    ]
+
+    @Test("Selects largest window by exact bundle ID")
+    func selectsByBundleID() throws {
+        let win = try WindowManager.selectWindow(from: sampleWindows, selector: WindowSelector(app: "com.ghchinoy.elvish"))
+        #expect(win.windowID == 2)
+    }
+
+    @Test("Falls back to frontmost window when selector is empty")
+    func selectsFrontmost() throws {
+        let win = try WindowManager.selectWindow(from: sampleWindows, selector: WindowSelector())
+        #expect(win.windowID == 3)
+    }
+
+    @Test("Converts window-local coordinates to global screen point with clamping")
+    func convertsCoordinates() {
+        let win = sampleWindows[1] // origin (100, 80), size 1200x800
+        let pt = win.toScreenPoint(localX: 250, localY: 120)
+        #expect(pt.x == 350)
+        #expect(pt.y == 200)
+
+        let clamped = win.toScreenPoint(localX: -50, localY: 9999)
+        #expect(clamped.x == 100)
+        #expect(clamped.y == 879)
+    }
+}
+
+@Suite("KeyMap Parsing")
+struct KeyMapTests {
+    @Test("Parses Command+Shift+S chord")
+    func parsesHotkeyChord() throws {
+        let chord = try KeyMap.parseChord(keys: ["command", "shift", "s"])
+        #expect(chord.keyCode == 1)
+        #expect(chord.modifiers.contains(.maskCommand))
+        #expect(chord.modifiers.contains(.maskShift))
+    }
+
+    @Test("Parses Enter and Arrow keys")
+    func parsesNamedKeys() throws {
+        #expect(KeyMap.keyCode(for: "Enter") == 36)
+        #expect(KeyMap.keyCode(for: "Escape") == 53)
+        #expect(KeyMap.keyCode(for: "ArrowDown") == 125)
+    }
+
+    @Test("Rejects unknown key names")
+    func rejectsUnknownKey() {
+        #expect(throws: InputError.self) {
+            _ = try KeyMap.parseChord(keys: ["cmd", "not_a_real_key"])
+        }
+    }
+}
+
+@Suite("MCP JSON-RPC Protocol & RiptideMacOS Profile")
+struct MCPServerTests {
+    @Test("Handles initialize, notifications/initialized, tools/list, observe_window, and act_window with capture_id pinning")
+    func fullMCPLifecycle() async throws {
+        let backend = MockBackend()
+        let server = MCPServer(backend: backend)
+
+        // 1. Initialize
+        let initReply = await server.handleLine(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#)
+        let initJSON = try decode(initReply)
+        #expect(initJSON["result"]?.objectValue?["serverInfo"]?.objectValue?["name"]?.stringValue == "riptide-macos-driver")
+
+        // 2. Notification produces nil reply
+        let notifReply = await server.handleLine(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        #expect(notifReply == nil)
+
+        // 3. tools/list returns 4 tools
+        let listReply = await server.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+        let listJSON = try decode(listReply)
+        let tools = listJSON["result"]?.objectValue?["tools"]?.arrayValue ?? []
+        let names = Set(tools.compactMap { $0.objectValue?["name"]?.stringValue })
+        #expect(names == Set(["permissions_status", "list_windows", "observe_window", "act_window"]))
+
+        // 4. observe_window returns JSON metadata + base64 PNG ImageContent
+        let obsReply = await server.handleLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"observe_window","arguments":{"app":"com.ghchinoy.elvish","include_axt":true}}}"#)
+        let obsJSON = try decode(obsReply)
+        let obsContent = obsJSON["result"]?.objectValue?["content"]?.arrayValue ?? []
+        #expect(obsContent.count == 2)
+        #expect(obsContent[1].objectValue?["type"]?.stringValue == "image")
+        #expect(obsContent[1].objectValue?["mimeType"]?.stringValue == "image/png")
+
+        let metaStr = obsContent[0].objectValue?["text"]?.stringValue ?? ""
+        let meta = try decode(metaStr)
+        let captureID = meta["capture_id"]?.stringValue ?? ""
+        #expect(captureID == "mac-cap-1")
+        #expect(meta["width"]?.intValue == 1200)
+        #expect(meta["ax_tree"]?.arrayValue?.count == 1)
+
+        // 5. act_window pins to window_id 101 via capture_id even without app arg
+        let actReq = #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"act_window","arguments":{"action":"click","capture_id":"mac-cap-1","args":{"x":600,"y":400}}}}"#
+        let actReply = await server.handleLine(actReq)
+        let actJSON = try decode(actReply)
+        #expect(actJSON["result"]?.objectValue?["isError"]?.boolValue == false)
+        #expect(backend.lastActSelector?.windowID == 101)
+        #expect(backend.lastAction == "click")
+        #expect(backend.lastArgs?["x"]?.intValue == 600)
+    }
+
+    private func decode(_ raw: String?) throws -> [String: JSONValue] {
+        let str = try #require(raw)
+        let val = try JSONDecoder().decode(JSONValue.self, from: Data(str.utf8))
+        return try #require(val.objectValue)
+    }
+}

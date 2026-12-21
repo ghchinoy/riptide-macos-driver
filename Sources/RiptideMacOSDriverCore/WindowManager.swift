@@ -1,0 +1,220 @@
+// Copyright 2026 Google LLC
+// Licensed under the Apache License, Version 2.0
+
+import AppKit
+import CoreGraphics
+import Foundation
+
+public struct WindowInfo: Sendable, Codable, Equatable {
+    public let windowID: UInt32
+    public let pid: Int32
+    public let app: String
+    public let bundleID: String
+    public let title: String
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+    public let isFrontmost: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case windowID = "window_id"
+        case pid
+        case app
+        case bundleID = "bundle_id"
+        case title
+        case x
+        case y
+        case width
+        case height
+        case isFrontmost = "is_frontmost"
+    }
+
+    public init(
+        windowID: UInt32,
+        pid: Int32,
+        app: String,
+        bundleID: String,
+        title: String,
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+        isFrontmost: Bool
+    ) {
+        self.windowID = windowID
+        self.pid = pid
+        self.app = app
+        self.bundleID = bundleID
+        self.title = title
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.isFrontmost = isFrontmost
+    }
+
+    /// Converts a window-relative pixel coordinate (from Riptide's denormalized
+    /// viewport space) into a global macOS CGEvent screen coordinate.
+    public func toScreenPoint(localX: Double, localY: Double) -> CGPoint {
+        let clampedX = min(max(localX, 0), max(width - 1, 0))
+        let clampedY = min(max(localY, 0), max(height - 1, 0))
+        return CGPoint(x: x + clampedX, y: y + clampedY)
+    }
+}
+
+public struct WindowSelector: Sendable, Equatable {
+    public let windowID: UInt32?
+    public let pid: Int32?
+    public let app: String?
+
+    public init(windowID: UInt32? = nil, pid: Int32? = nil, app: String? = nil) {
+        self.windowID = windowID
+        self.pid = pid
+        let trimmed = app?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.app = (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+}
+
+public enum WindowManagerError: Error, LocalizedError, Sendable {
+    case windowNotFound(String)
+    case processExited(Int32)
+
+    public var errorDescription: String? {
+        switch self {
+        case .windowNotFound(let detail):
+            return "Target window not found: \(detail)"
+        case .processExited(let pid):
+            return "Target application process \(pid) is no longer running"
+        }
+    }
+}
+
+public enum WindowManager {
+    private static let excludedOwners: Set<String> = [
+        "Window Server",
+        "Control Center",
+        "Notification Center",
+        "Dock",
+        "SystemUIServer",
+        "Spotlight",
+    ]
+
+    /// Lists visible, normal-layer on-screen macOS application windows.
+    public static func listWindows() -> [WindowInfo] {
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+
+        // Cache PID -> bundleID lookups across windows belonging to the same app.
+        var bundleCache: [Int32: String] = [:]
+        var result: [WindowInfo] = []
+
+        for entry in rawList {
+            let layer = entry[kCGWindowLayer as String] as? Int ?? -1
+            if layer != 0 { continue }
+
+            guard
+                let windowNum = entry[kCGWindowNumber as String] as? UInt32,
+                let ownerPID = entry[kCGWindowOwnerPID as String] as? Int32,
+                let ownerName = entry[kCGWindowOwnerName as String] as? String,
+                !excludedOwners.contains(ownerName),
+                let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+                let rect = CGRect(dictionaryRepresentation: boundsDict)
+            else {
+                continue
+            }
+
+            if rect.width < 40 || rect.height < 40 {
+                continue
+            }
+
+            let title = (entry[kCGWindowName as String] as? String) ?? ""
+            let bundleID: String
+            if let cached = bundleCache[ownerPID] {
+                bundleID = cached
+            } else {
+                let resolved = NSRunningApplication(processIdentifier: ownerPID)?.bundleIdentifier ?? ""
+                bundleCache[ownerPID] = resolved
+                bundleID = resolved
+            }
+
+            result.append(WindowInfo(
+                windowID: windowNum,
+                pid: ownerPID,
+                app: ownerName,
+                bundleID: bundleID,
+                title: title,
+                x: Double(rect.origin.x),
+                y: Double(rect.origin.y),
+                width: Double(rect.size.width),
+                height: Double(rect.size.height),
+                isFrontmost: ownerPID == frontmostPID
+            ))
+        }
+
+        return result
+    }
+
+    /// Deterministically selects a window from `windows` using priority:
+    /// `window_id` > `pid` > `app` (exact bundleID/name, then substring) > frontmost window.
+    public static func selectWindow(from windows: [WindowInfo], selector: WindowSelector) throws -> WindowInfo {
+        if let wid = selector.windowID {
+            if let match = windows.first(where: { $0.windowID == wid }) {
+                return match
+            }
+            throw WindowManagerError.windowNotFound("window_id=\(wid)")
+        }
+
+        if let pid = selector.pid {
+            let matches = windows.filter { $0.pid == pid }
+            if let best = matches.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+                return best
+            }
+            throw WindowManagerError.windowNotFound("pid=\(pid)")
+        }
+
+        if let appQuery = selector.app {
+            let q = appQuery.lowercased()
+            // 1. Exact bundle ID or exact app name match.
+            let exact = windows.filter {
+                $0.bundleID.lowercased() == q || $0.app.lowercased() == q
+            }
+            if let best = exact.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+                return best
+            }
+            // 2. Case-insensitive substring match on bundle ID, app name, or window title.
+            let partial = windows.filter {
+                $0.bundleID.lowercased().contains(q)
+                    || $0.app.lowercased().contains(q)
+                    || $0.title.lowercased().contains(q)
+            }
+            if let best = partial.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+                return best
+            }
+            throw WindowManagerError.windowNotFound("app=\(appQuery)")
+        }
+
+        if let front = windows.first(where: \.isFrontmost) {
+            return front
+        }
+        if let first = windows.first {
+            return first
+        }
+        throw WindowManagerError.windowNotFound("no visible application windows")
+    }
+
+    /// Activates the target process and verifies it is still running.
+    @discardableResult
+    public static func activateProcess(pid: Int32) throws -> Bool {
+        guard let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated else {
+            throw WindowManagerError.processExited(pid)
+        }
+        if running.isActive {
+            return true
+        }
+        return running.activate()
+    }
+}
