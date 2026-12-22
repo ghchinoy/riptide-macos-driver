@@ -138,12 +138,21 @@ struct MCPServerTests {
         let notifReply = await server.handleLine(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         #expect(notifReply == nil)
 
-        // 3. tools/list returns 4 tools
+        // 3. tools/list returns 5 tools
         let listReply = await server.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
         let listJSON = try decode(listReply)
         let tools = listJSON["result"]?.objectValue?["tools"]?.arrayValue ?? []
         let names = Set(tools.compactMap { $0.objectValue?["name"]?.stringValue })
-        #expect(names == Set(["permissions_status", "list_windows", "observe_window", "act_window"]))
+        #expect(names == Set(["doctor", "permissions_status", "list_windows", "observe_window", "act_window"]))
+
+        // 3b. doctor tool returns structured checks
+        let docReply = await server.handleLine(#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"doctor","arguments":{}}}"#)
+        let docJSON = try decode(docReply)
+        #expect(docJSON["result"]?.objectValue?["isError"]?.boolValue == false)
+        let docText = docJSON["result"]?.objectValue?["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue ?? ""
+        let docMeta = try decode(docText)
+        #expect(docMeta["ready"]?.boolValue == true)
+        #expect((docMeta["checks"]?.arrayValue?.count ?? 0) >= 4)
 
         // 4. observe_window returns JSON metadata + base64 PNG ImageContent
         let obsReply = await server.handleLine(#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"observe_window","arguments":{"app":"com.ghchinoy.elvish","include_axt":true}}}"#)
@@ -174,5 +183,56 @@ struct MCPServerTests {
         let str = try #require(raw)
         let val = try JSONDecoder().decode(JSONValue.self, from: Data(str.utf8))
         return try #require(val.objectValue)
+    }
+}
+
+@Suite("DriverDoctor & Code Signature Diagnostics")
+struct DoctorTests {
+    @Test("Parses ad-hoc and Developer ID codesign output")
+    func parsesCodesignOutput() {
+        let adhoc = """
+        Executable=/tmp/riptide-macos-driver
+        Identifier=com.ghchinoy.riptide-macos-driver
+        Signature=adhoc
+        """
+        let adhocInfo = DriverDoctor.parseCodesignOutput(adhoc, exitCode: 0)
+        #expect(adhocInfo.signed == true)
+        #expect(adhocInfo.adHoc == true)
+        #expect(adhocInfo.identifier == "com.ghchinoy.riptide-macos-driver")
+
+        let devID = """
+        Executable=/tmp/riptide-macos-driver
+        Identifier=com.ghchinoy.riptide-macos-driver
+        Authority=Developer ID Application: Example Corp (TEAM123)
+        """
+        let devInfo = DriverDoctor.parseCodesignOutput(devID, exitCode: 0)
+        #expect(devInfo.signed == true)
+        #expect(devInfo.adHoc == false)
+        #expect(devInfo.authority.contains("Developer ID Application"))
+
+        let unsigned = DriverDoctor.parseCodesignOutput("code object is not signed at all", exitCode: 1)
+        #expect(unsigned.signed == false)
+    }
+
+    @Test("Formats human-readable doctor output with missing Post Event remediation")
+    func formatsDoctorReport() {
+        let app = ResponsibleAppInfo(name: "Rex", bundleID: "com.superlogical.rex", bundlePath: "/Applications/Rex.app", pid: 123)
+        let perms = PermissionsReport(accessibility: true, postEvent: false, screenRecording: true, responsibleApp: app, guidance: [])
+        let sig = CodeSignatureInfo(signed: true, adHoc: true, identifier: "com.ghchinoy.riptide-macos-driver", authority: "", summary: "ad-hoc (com.ghchinoy.riptide-macos-driver)")
+        let report = DoctorReport(
+            ready: false,
+            executablePath: "/tmp/riptide-macos-driver",
+            responsibleApp: app,
+            codeSignature: sig,
+            permissions: perms,
+            visibleWindowCount: 5,
+            checks: [
+                DoctorCheck(id: "post_event", name: "CGEvent Post Event", status: .fail, detail: "MISSING", remediation: "Reopen Rex"),
+            ]
+        )
+        let text = report.formatHuman()
+        #expect(text.contains("/Applications/Rex.app"))
+        #expect(text.contains("NOT READY"))
+        #expect(text.contains("Reopen Rex"))
     }
 }

@@ -18,17 +18,27 @@ make build
 make bundle
 ```
 
-## macOS Permissions (TCC)
+## macOS Permissions (TCC) — Guided Setup & Troubleshooting
+
+macOS enforces **three separate TCC checks** for desktop automation:
+1. **Accessibility** (`AXIsProcessTrusted`) — read `AXUIElement` trees and raise windows
+2. **Post Event** (`CGPreflightPostEventAccess`) — synthesize `CGEvent` mouse clicks, typing, hotkeys, and scrolling
+3. **Screen Recording** (`CGPreflightScreenCaptureAccess`) — capture windows via `ScreenCaptureKit`
+
+Run `doctor` first to see exactly which app macOS attributes TCC permissions to, or run `setup` for guided configuration:
 
 ```bash
-# Check status (exits 2 if any grant is missing)
-.build/release/riptide-macos-driver permissions
+# Full diagnostics (responsible parent app, code signature, all 3 TCC gates, AX probe)
+make doctor
 
-# Trigger macOS System Settings prompts
-.build/release/riptide-macos-driver permissions --prompt
+# Guided interactive setup (triggers prompts, opens System Settings panes, polls until ready)
+make setup
 ```
 
-Grant **Accessibility** and **Screen & System Audio Recording** in **System Settings → Privacy & Security** to `RiptideMacOSDriver.app` (or the terminal launching the binary).
+### Common macOS Gotchas
+- **Responsible Parent App:** When `riptide` spawns `riptide-macos-driver` as a child `stdio` process inside your terminal (e.g. **Rex** `/Applications/Rex.app`, **iTerm2**, **Terminal**, **Cursor**), macOS checks TCC against that **parent GUI `.app`**, not just the child binary. `doctor` prints the exact `.app` path to add via **`+`** in **System Settings → Privacy & Security → Accessibility** and **Screen & System Audio Recording**.
+- **`Accessibility: GRANTED` yet `Post Event: MISSING`:** macOS frequently caches an older `Post Event` refusal inside a running terminal session. Fully quit (`Cmd+Q`) and reopen your terminal app once after enabling Accessibility, then re-verify with `riptide-macos-driver doctor`.
+- **Ad-Hoc Signing CDHash Churn:** `make bundle` defaults to ad-hoc signing (`codesign --sign -`), which generates a new CDHash every rebuild. Either grant TCC to your stable terminal app (recommended for local dev) or pass a stable local certificate (`SIGN_IDENTITY="My Local Cert" make bundle`).
 
 ## Using with Riptide
 

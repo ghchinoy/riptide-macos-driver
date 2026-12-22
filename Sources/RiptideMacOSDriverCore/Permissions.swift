@@ -1,15 +1,39 @@
 // Copyright 2026 Google LLC
 // Licensed under the Apache License, Version 2.0
 
+import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
+
+public struct ResponsibleAppInfo: Sendable, Codable, Equatable {
+    public let name: String
+    public let bundleID: String
+    public let bundlePath: String
+    public let pid: Int32
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case bundleID = "bundle_id"
+        case bundlePath = "bundle_path"
+        case pid
+    }
+
+    public init(name: String, bundleID: String, bundlePath: String, pid: Int32) {
+        self.name = name
+        self.bundleID = bundleID
+        self.bundlePath = bundlePath
+        self.pid = pid
+    }
+}
 
 public struct PermissionsReport: Sendable, Codable, Equatable {
     public let accessibility: Bool
     public let postEvent: Bool
     public let screenRecording: Bool
     public let ready: Bool
+    public let responsibleApp: ResponsibleAppInfo?
     public let guidance: [String]
 
     enum CodingKeys: String, CodingKey {
@@ -17,19 +41,73 @@ public struct PermissionsReport: Sendable, Codable, Equatable {
         case postEvent = "post_event"
         case screenRecording = "screen_recording"
         case ready
+        case responsibleApp = "responsible_app"
         case guidance
     }
 
-    public init(accessibility: Bool, postEvent: Bool, screenRecording: Bool, guidance: [String]) {
+    public init(
+        accessibility: Bool,
+        postEvent: Bool,
+        screenRecording: Bool,
+        responsibleApp: ResponsibleAppInfo? = nil,
+        guidance: [String]
+    ) {
         self.accessibility = accessibility
         self.postEvent = postEvent
         self.screenRecording = screenRecording
         self.ready = accessibility && postEvent && screenRecording
+        self.responsibleApp = responsibleApp
         self.guidance = guidance
     }
 }
 
 public enum PermissionsChecker {
+    public static let accessibilitySettingsURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    public static let screenRecordingSettingsURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+
+    /// Walks the parent PID chain to locate the enclosing GUI `.app` bundle
+    /// that macOS TCC attributes permissions to when the driver is launched
+    /// from a terminal or host IDE.
+    public static func detectResponsibleApp() -> ResponsibleAppInfo? {
+        var pid = getpid()
+        var visited: Set<Int32> = []
+        var outermostApp: ResponsibleAppInfo?
+
+        for _ in 0..<24 {
+            if pid <= 1 || visited.contains(pid) {
+                break
+            }
+            visited.insert(pid)
+
+            if let running = NSRunningApplication(processIdentifier: pid),
+               let bundleURL = running.bundleURL,
+               bundleURL.pathExtension == "app" {
+                let name = running.localizedName ?? bundleURL.deletingPathExtension().lastPathComponent
+                outermostApp = ResponsibleAppInfo(
+                    name: name,
+                    bundleID: running.bundleIdentifier ?? "",
+                    bundlePath: bundleURL.path,
+                    pid: pid
+                )
+            }
+
+            let parent = parentPID(of: pid)
+            if parent <= 1 || parent == pid {
+                break
+            }
+            pid = parent
+        }
+        return outermostApp
+    }
+
+    private static func parentPID(of pid: Int32) -> Int32 {
+        var info = proc_bsdinfo()
+        let size = MemoryLayout<proc_bsdinfo>.stride
+        let rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(size))
+        guard rc == Int32(size) else { return 0 }
+        return Int32(info.pbi_ppid)
+    }
+
     /// Checks macOS Accessibility, Post Event (CGEvent synthesis), and Screen Recording TCC permissions.
     /// When `prompt` is true, invokes macOS system consent prompts for any missing grant.
     public static func check(prompt: Bool = false) -> PermissionsReport {
@@ -56,18 +134,34 @@ public enum PermissionsChecker {
             screenGranted = CGPreflightScreenCaptureAccess()
         }
 
+        let responsible = detectResponsibleApp()
+        let targetHint: String
+        if let app = responsible {
+            targetHint = "\(app.name) (\(app.bundlePath))"
+        } else {
+            targetHint = "your terminal/host app or RiptideMacOSDriver.app"
+        }
+
         var guidance: [String] = []
-        if !axGranted || !postEventGranted {
-            guidance.append("Grant Accessibility (Post Event) access in System Settings -> Privacy & Security -> Accessibility for the terminal running riptide (e.g. /Applications/Rex.app) and/or RiptideMacOSDriver.app, then restart the terminal if macOS cached an older grant.")
+        if !axGranted {
+            guidance.append("Grant Accessibility to \(targetHint) in System Settings -> Privacy & Security -> Accessibility (run: open \"\(accessibilitySettingsURL)\").")
+        }
+        if !postEventGranted {
+            if axGranted {
+                guidance.append("Post Event access is still denied even though Accessibility is trusted. Quit and reopen \(targetHint) (or toggle it off and back on in Accessibility) so macOS refreshes CGEvent Post Event trust.")
+            } else {
+                guidance.append("Enable \(targetHint) under Accessibility to grant CGEvent Post Event access, then reopen the terminal.")
+            }
         }
         if !screenGranted {
-            guidance.append("Grant Screen & System Audio Recording access in System Settings -> Privacy & Security -> Screen & System Audio Recording, then restart the driver.")
+            guidance.append("Grant Screen & System Audio Recording to \(targetHint) in System Settings -> Privacy & Security -> Screen & System Audio Recording (run: open \"\(screenRecordingSettingsURL)\").")
         }
 
         return PermissionsReport(
             accessibility: axGranted,
             postEvent: postEventGranted,
             screenRecording: screenGranted,
+            responsibleApp: responsible,
             guidance: guidance
         )
     }

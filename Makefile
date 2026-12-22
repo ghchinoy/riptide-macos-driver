@@ -1,4 +1,4 @@
-.PHONY: build test bundle permissions windows clean
+.PHONY: build test bundle doctor setup permissions windows clean
 
 build:
 	swift build -c release
@@ -9,6 +9,12 @@ test:
 bundle:
 	chmod +x scripts/bundle-app.sh
 	./scripts/bundle-app.sh
+
+doctor: build
+	.build/release/riptide-macos-driver doctor
+
+setup: build
+	.build/release/riptide-macos-driver setup
 
 permissions: build
 	.build/release/riptide-macos-driver permissions

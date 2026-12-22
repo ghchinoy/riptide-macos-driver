@@ -152,6 +152,10 @@ public actor MCPServer {
     private func dispatchTool(name: String, args: [String: JSONValue]) async -> JSONValue {
         do {
             switch name {
+            case "doctor":
+                let report = DriverDoctor.run(backend: backend)
+                return textToolResult(encodeCodable(report), isError: false)
+
             case "permissions_status":
                 let prompt = args["prompt"]?.boolValue ?? false
                 let report = backend.checkPermissions(prompt: prompt)
@@ -290,6 +294,15 @@ public actor MCPServer {
     }
 
     private static let toolDefinitions: [JSONValue] = [
+        .object([
+            "name": .string("doctor"),
+            "description": .string("Run a comprehensive macOS TCC diagnostic (responsible parent app, code signature stability, Accessibility, Post Event, Screen Recording, window count, and AX probe)."),
+            "annotations": .object(["readOnlyHint": .bool(true)]),
+            "inputSchema": .object([
+                "type": .string("object"),
+                "properties": .object([:]),
+            ]),
+        ]),
         .object([
             "name": .string("permissions_status"),
             "description": .string("Check macOS Accessibility and Screen Recording TCC permissions and return setup guidance."),
