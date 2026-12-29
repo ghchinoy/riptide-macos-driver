@@ -51,10 +51,13 @@ jobs:
             --generate-notes
 
       - name: Update Homebrew Cask (optional)
-        if: ${{ secrets.RELEASE_TOKEN != '' || secrets.HOMEBREW_TAP_GITHUB_TOKEN != '' }}
         env:
           TAP_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
         run: |
+          if [[ -z "${TAP_TOKEN:-}" ]]; then
+            echo "No RELEASE_TOKEN or HOMEBREW_TAP_GITHUB_TOKEN configured; skipping automatic Homebrew Cask update."
+            exit 0
+          fi
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/ghchinoy/homebrew-tap.git" /tmp/homebrew-tap
           cat > /tmp/homebrew-tap/Casks/riptide-macos-driver.rb <<EOF
           # Auto-updated by riptide-macos-driver release workflow.
