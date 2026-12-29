@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Universal macOS .app & Publish Release
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Swift toolchain version
+        run: swift --version
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build universal .app archive
+        env:
+          VERSION: ${{ github.ref_name }}
+          ARCH: universal
+          ARCHIVE: "1"
+          SIGN_IDENTITY: "-"
+        run: |
+          chmod +x scripts/bundle-app.sh
+          ./scripts/bundle-app.sh
+          CLEAN_VERSION="${VERSION#v}"
+          ARCHIVE_NAME="riptide-macos-driver_${CLEAN_VERSION}_darwin_universal.tar.gz"
+          cp "dist/${ARCHIVE_NAME}.sha256" dist/checksums.txt
+          echo "CLEAN_VERSION=${CLEAN_VERSION}" >> "$GITHUB_ENV"
+          echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> "$GITHUB_ENV"
+          echo "SHA256=$(awk '{print $1}' dist/checksums.txt)" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/${ARCHIVE_NAME}" \
+            "dist/checksums.txt" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes
+
+      - name: Update Homebrew Cask (optional)
+        if: ${{ secrets.RELEASE_TOKEN != '' || secrets.HOMEBREW_TAP_GITHUB_TOKEN != '' }}
+        env:
+          TAP_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/ghchinoy/homebrew-tap.git" /tmp/homebrew-tap
+          cat > /tmp/homebrew-tap/Casks/riptide-macos-driver.rb <<EOF
+          # Auto-updated by riptide-macos-driver release workflow.
+          cask "riptide-macos-driver" do
+            version "${CLEAN_VERSION}"
+            sha256 "${SHA256}"
+
+            url "https://github.com/ghchinoy/riptide-macos-driver/releases/download/v#{version}/riptide-macos-driver_#{version}_darwin_universal.tar.gz"
+            name "Riptide macOS Driver"
+            desc "Native Swift 6 macOS MCP desktop driver for Riptide (ScreenCaptureKit + AXUIElement + CGEvent)"
+            homepage "https://github.com/ghchinoy/riptide-macos-driver"
+
+            depends_on macos: ">= :sonoma"
+
+            app "RiptideMacOSDriver.app"
+            binary "#{appdir}/RiptideMacOSDriver.app/Contents/MacOS/riptide-macos-driver"
+
+            postflight do
+              system_command "/usr/bin/xattr",
+                             args: ["-dr", "com.apple.quarantine", "#{appdir}/RiptideMacOSDriver.app"]
+            end
+
+            caveats <<~EOS
+              Run guided TCC setup before automating desktop apps:
+                riptide-macos-driver doctor
+                riptide-macos-driver setup
+            EOS
+          end
+          EOF
+          cd /tmp/homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/riptide-macos-driver.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(cask): update riptide-macos-driver to v${CLEAN_VERSION}"
+            git push origin HEAD:main
+          fi

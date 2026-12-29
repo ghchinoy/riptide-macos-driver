@@ -7,16 +7,35 @@ Native Swift 6 macOS desktop driver speaking the **Model Context Protocol (MCP)*
 - **Zero external dependencies:** Pure Apple frameworks (`ScreenCaptureKit`, `ApplicationServices` / `AXUIElement`, `CoreGraphics` / `CGEvent`, `AppKit`, `ImageIO`).
 - **Logical 1:1 window capture:** Captures the target window via `SCScreenshotManager.captureImage` at logical point dimensions (`WindowInfo.width x WindowInfo.height`), avoiding Retina 2× coordinate drift.
 - **Window-pinned `capture_id`:** `observe_window` returns a monotonic `capture_id` (`mac-cap-N`) alongside PNG `ImageContent` and a bounded `AXUIElement` tree; `act_window` pins actions to that window and translates local pixel coordinates to global screen coordinates.
-- **Focus-loss safety guard:** Verifies the target PID is alive and brings it frontmost before dispatching `CGEvent` input.
-- **`.app` bundle packaging:** `make bundle` packages `dist/RiptideMacOSDriver.app` (`com.ghchinoy.riptide-macos-driver`, `LSUIElement=true`) so macOS Accessibility & Screen Recording TCC grants bind cleanly.
+- **Focus-loss safety guard & native AX fallback:** Verifies the target PID is alive, auto-launches `--target-app` when needed, raises the target window (`AXFrontmost`/`AXRaise`), and falls back to native `AXPress` when `CGEvent` Post Event access is missing.
+- **`.app` bundle packaging:** `make bundle` packages `dist/RiptideMacOSDriver.app` (`com.ghchinoy.riptide-macos-driver`, `LSUIElement=true`) so macOS Accessibility, Post Event, and Screen Recording TCC grants bind cleanly.
 
-## Build & Test
+## Install
+
+### Homebrew (Recommended)
+
+```bash
+brew install --cask ghchinoy/tap/riptide-macos-driver
+```
+
+This installs `/Applications/RiptideMacOSDriver.app` and links `riptide-macos-driver` onto your `PATH`.
+
+### Build from Source
 
 ```bash
 swift test
 make build
 make bundle
 ```
+
+## Code Signing & Avoiding TCC Churn
+
+`scripts/bundle-app.sh` defaults to `SIGN_IDENTITY=auto`, which automatically detects an `Apple Development` or `Developer ID Application` certificate in your macOS Keychain (`make sign-identities` to inspect) and signs with Hardened Runtime (`--options runtime`). That keeps the designated requirement stable across rebuilds so macOS does **not** invalidate your Accessibility / Screen Recording TCC grants every time you recompile.
+
+- **Explicit identity:** `SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" make bundle` (or pass the 40-char SHA-1 hash from `make sign-identities` if multiple matching certs exist).
+- **Force ad-hoc (CI / no local cert):** `SIGN_IDENTITY=- make bundle`
+- **No Apple Developer account?** Create a free self-signed code-signing certificate once in **Keychain Access → Certificate Assistant → Create a Certificate…** (Name: `Riptide Local Sign`, Certificate Type: **Code Signing**), then run `SIGN_IDENTITY="Riptide Local Sign" make bundle`.
+- **Universal release archive:** `make release-archive` builds an `arm64 + x86_64` fat `.app` bundle tarball and `.sha256` checksum in `dist/`.
 
 ## macOS Permissions (TCC) — Guided Setup & Troubleshooting
 
@@ -29,45 +48,52 @@ Run `doctor` first to see exactly which app macOS attributes TCC permissions to,
 
 ```bash
 # Full diagnostics (responsible parent app, code signature, all 3 TCC gates, AX probe)
-make doctor
+riptide-macos-driver doctor
 
 # Guided interactive setup (triggers prompts, opens System Settings panes, polls until ready)
-make setup
+riptide-macos-driver setup
 ```
 
 ### Common macOS Gotchas
 - **Responsible Parent App:** When `riptide` spawns `riptide-macos-driver` as a child `stdio` process inside your terminal (e.g. **Rex** `/Applications/Rex.app`, **iTerm2**, **Terminal**, **Cursor**), macOS checks TCC against that **parent GUI `.app`**, not just the child binary. `doctor` prints the exact `.app` path to add via **`+`** in **System Settings → Privacy & Security → Accessibility** and **Screen & System Audio Recording**.
 - **`Accessibility: GRANTED` yet `Post Event: MISSING`:** macOS frequently caches an older `Post Event` refusal inside a running terminal session. Fully quit (`Cmd+Q`) and reopen your terminal app once after enabling Accessibility, then re-verify with `riptide-macos-driver doctor`.
-- **Ad-Hoc Signing CDHash Churn:** `make bundle` defaults to ad-hoc signing (`codesign --sign -`), which generates a new CDHash every rebuild. Either grant TCC to your stable terminal app (recommended for local dev) or pass a stable local certificate (`SIGN_IDENTITY="My Local Cert" make bundle`).
+- **Ad-Hoc Signing CDHash Churn:** Ad-hoc signed binaries (`codesign --sign -`) generate a new CDHash every rebuild. Use `SIGN_IDENTITY=auto` with a stable local/Apple cert or grant TCC to your terminal app.
 
 ## Using with Riptide
+
+If `riptide-macos-driver` is installed via Homebrew (or on `PATH`), `--driver-cmd` can be omitted:
 
 ```bash
 riptide run \
   --driver macos \
-  --driver-cmd "$(pwd)/dist/RiptideMacOSDriver.app/Contents/MacOS/riptide-macos-driver mcp" \
   --target-app "Calculator" \
   --prompt "Calculate 42 * 17 and report the result" \
   --gif
 ```
 
-If `riptide-macos-driver` is installed on `PATH`, `--driver-cmd` can be omitted:
+Or point explicitly at a local build:
 
 ```bash
-riptide run --driver macos --target-app "com.ghchinoy.elvish" --prompt "..."
+riptide run \
+  --driver macos \
+  --driver-cmd "$(pwd)/dist/RiptideMacOSDriver.app/Contents/MacOS/riptide-macos-driver mcp" \
+  --target-app "com.ghchinoy.elvish" \
+  --prompt "..." \
+  --gif
 ```
 
 ## Using Standalone in Antigravity (`agy`)
 
 ```bash
-agy mcp add riptide-macos "$(pwd)/.build/release/riptide-macos-driver" mcp
+agy mcp add riptide-macos riptide-macos-driver mcp
 ```
 
 ## MCP Tools
 
 | Tool | Read-Only | Description |
 | :--- | :---: | :--- |
-| `permissions_status` | Yes | Check Accessibility & Screen Recording TCC grants (with optional `prompt: true`). |
+| `permissions_status` | Yes | Check Accessibility, Post Event, and Screen Recording TCC grants (with optional `prompt: true`). |
+| `doctor` | Yes | Run full TCC, responsible parent app, code-signature stability, window enumeration, and live AX probe diagnostics. |
 | `list_windows` | Yes | List visible on-screen macOS windows (`window_id`, `pid`, `app`, `bundle_id`, `title`, bounds, `is_frontmost`). |
 | `observe_window` | Yes | Capture window PNG `ImageContent`, logical dimensions, `capture_id`, and optional `AXUIElement` tree (`include_axt: true`). |
 | `act_window` | No | Execute `ENVIRONMENT_DESKTOP` actions (`click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `mouse_down`, `mouse_up`, `move`, `drag_and_drop`, `type`, `press_key`, `key_down`, `key_up`, `hotkey`, `scroll`, `wait`). |
