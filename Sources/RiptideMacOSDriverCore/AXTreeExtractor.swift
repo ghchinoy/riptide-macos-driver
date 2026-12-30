@@ -22,8 +22,10 @@ public struct AXFrame: Sendable, Codable, Equatable {
 public struct AXNode: Sendable, Codable, Equatable {
     public let role: String
     public let subrole: String?
+    public let identifier: String?
     public let title: String?
     public let label: String?
+    public let placeholder: String?
     public let value: String?
     public let enabled: Bool?
     public let frame: AXFrame?
@@ -31,24 +33,42 @@ public struct AXNode: Sendable, Codable, Equatable {
     public init(
         role: String,
         subrole: String? = nil,
+        identifier: String? = nil,
         title: String? = nil,
         label: String? = nil,
+        placeholder: String? = nil,
         value: String? = nil,
         enabled: Bool? = nil,
         frame: AXFrame? = nil
     ) {
         self.role = role
         self.subrole = subrole
+        self.identifier = identifier
         self.title = title
         self.label = label
+        self.placeholder = placeholder
         self.value = value
         self.enabled = enabled
         self.frame = frame
     }
 }
 
+public struct AXProbeResult: Sendable, Equatable {
+    public let nodes: [AXNode]
+    /// Raw AXError status from the root element probe (`0` = `.success`,
+    /// `-25211` = `.apiDisabled`).
+    public let axErrorCode: Int32
+    public let apiDisabled: Bool
+
+    public init(nodes: [AXNode], axErrorCode: Int32 = 0, apiDisabled: Bool = false) {
+        self.nodes = nodes
+        self.axErrorCode = axErrorCode
+        self.apiDisabled = apiDisabled
+    }
+}
+
 public enum AXTreeExtractor {
-    public static let defaultMaxDepth = 8
+    public static let defaultMaxDepth = 16
     public static let defaultMaxNodes = 250
 
     private static let interactiveRoles: Set<String> = [
@@ -63,13 +83,20 @@ public enum AXTreeExtractor {
         "AXPopUpButton",
         "AXMenuButton",
         "AXMenuItem",
+        "AXMenuBarItem",
         "AXLink",
         "AXSlider",
         "AXIncrementor",
         "AXTab",
+        "AXTabGroup",
         "AXDisclosureTriangle",
         "AXSwitch",
         "AXSegmentedControl",
+        "AXHeading",
+        "AXWebArea",
+        "AXRow",
+        "AXOutlineRow",
+        "AXCell",
     ]
 
     /// Extracts a bounded list of interactive or labeled accessibility nodes
@@ -79,23 +106,101 @@ public enum AXTreeExtractor {
         maxDepth: Int = defaultMaxDepth,
         maxNodes: Int = defaultMaxNodes
     ) -> [AXNode] {
+        probe(for: window, maxDepth: maxDepth, maxNodes: maxNodes).nodes
+    }
+
+    /// Probes and extracts the accessibility tree for `window`, preserving the
+    /// underlying `AXError` code so callers (`doctor`) can distinguish between
+    /// TCC denial (`AXError.apiDisabled == -25211`, even when `AXIsProcessTrusted()`
+    /// returned `true`) and genuinely minimal custom-rendered AX trees.
+    public static func probe(
+        for window: WindowInfo,
+        maxDepth: Int = defaultMaxDepth,
+        maxNodes: Int = defaultMaxNodes
+    ) -> AXProbeResult {
         guard AXIsProcessTrusted() else {
-            return []
+            return AXProbeResult(nodes: [], axErrorCode: AXError.apiDisabled.rawValue, apiDisabled: true)
         }
 
         let appElement = AXUIElementCreateApplication(window.pid)
+
+        // Wake lazy macOS accessibility bridges used by Flutter, WKWebView/Wails,
+        // Electron, and Chromium windows.
+        AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+
+        var roleRef: CFTypeRef?
+        let probeErr = AXUIElementCopyAttributeValue(appElement, kAXRoleAttribute as CFString, &roleRef)
+        if probeErr == .apiDisabled {
+            return AXProbeResult(nodes: [], axErrorCode: probeErr.rawValue, apiDisabled: true)
+        }
+
         let rootElement = findTargetWindowElement(appElement: appElement, window: window) ?? appElement
 
+        // Breadth-first traversal (BFS) ensures balanced coverage across deep
+        // SwiftUI / Wails / Flutter trees without starving sibling panes when
+        // a dense toolbar or sidebar hits maxNodes.
         var nodes: [AXNode] = []
-        traverse(
-            element: rootElement,
-            windowOrigin: CGPoint(x: window.x, y: window.y),
-            depth: 0,
-            maxDepth: maxDepth,
-            maxNodes: maxNodes,
-            into: &nodes
-        )
-        return nodes
+        var queue: [(element: AXUIElement, depth: Int)] = [(rootElement, 0)]
+        var head = 0
+        let windowOrigin = CGPoint(x: window.x, y: window.y)
+
+        while head < queue.count && nodes.count < maxNodes {
+            let current = queue[head]
+            head += 1
+
+            let role = copyString(current.element, kAXRoleAttribute) ?? ""
+            let subrole = trimNonEmpty(copyString(current.element, kAXSubroleAttribute))
+            let identifier = trimNonEmpty(copyString(current.element, kAXIdentifierAttribute))
+            let title = trimNonEmpty(copyString(current.element, kAXTitleAttribute))
+            let desc = trimNonEmpty(copyString(current.element, kAXDescriptionAttribute))
+                ?? trimNonEmpty(copyString(current.element, kAXHelpAttribute))
+            let placeholder = trimNonEmpty(copyString(current.element, kAXPlaceholderValueAttribute))
+            let val = trimNonEmpty(copyValueString(current.element), maxLength: 160)
+            let enabled = copyBool(current.element, kAXEnabledAttribute)
+            let frame = copyRelativeFrame(current.element, windowOrigin: windowOrigin)
+
+            let isInteresting = interactiveRoles.contains(role)
+                || identifier != nil
+                || title != nil
+                || desc != nil
+                || placeholder != nil
+                || (role == "AXStaticText" && val != nil)
+
+            if !role.isEmpty && isInteresting {
+                nodes.append(AXNode(
+                    role: role,
+                    subrole: subrole,
+                    identifier: identifier,
+                    title: title,
+                    label: desc,
+                    placeholder: placeholder,
+                    value: val,
+                    enabled: enabled,
+                    frame: frame
+                ))
+                if nodes.count >= maxNodes {
+                    break
+                }
+            }
+
+            if current.depth < maxDepth {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(current.element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement] {
+                    // Don't exhaust depth budget on transparent layout containers.
+                    let nextDepth = (role == "AXGroup" && title == nil && desc == nil && identifier == nil)
+                        ? current.depth
+                        : current.depth + 1
+                    for child in children {
+                        if queue.count >= maxNodes * 8 { break }
+                        queue.append((child, nextDepth))
+                    }
+                }
+            }
+        }
+
+        return AXProbeResult(nodes: nodes, axErrorCode: probeErr.rawValue, apiDisabled: false)
     }
 
     private static func findTargetWindowElement(appElement: AXUIElement, window: WindowInfo) -> AXUIElement? {
@@ -112,63 +217,6 @@ public enum AXTreeExtractor {
             }
         }
         return axWindows.first
-    }
-
-    private static func traverse(
-        element: AXUIElement,
-        windowOrigin: CGPoint,
-        depth: Int,
-        maxDepth: Int,
-        maxNodes: Int,
-        into out: inout [AXNode]
-    ) {
-        if depth > maxDepth || out.count >= maxNodes {
-            return
-        }
-
-        let role = copyString(element, kAXRoleAttribute) ?? ""
-        let subrole = copyString(element, kAXSubroleAttribute)
-        let title = trimNonEmpty(copyString(element, kAXTitleAttribute))
-        let desc = trimNonEmpty(copyString(element, kAXDescriptionAttribute))
-        let val = trimNonEmpty(copyValueString(element), maxLength: 160)
-        let enabled = copyBool(element, kAXEnabledAttribute)
-        let frame = copyRelativeFrame(element, windowOrigin: windowOrigin)
-
-        let isInteresting = interactiveRoles.contains(role)
-            || title != nil
-            || desc != nil
-            || (role == "AXStaticText" && val != nil)
-
-        if !role.isEmpty && isInteresting {
-            out.append(AXNode(
-                role: role,
-                subrole: trimNonEmpty(subrole),
-                title: title,
-                label: desc,
-                value: val,
-                enabled: enabled,
-                frame: frame
-            ))
-            if out.count >= maxNodes {
-                return
-            }
-        }
-
-        var childrenRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-           let children = childrenRef as? [AXUIElement] {
-            for child in children {
-                if out.count >= maxNodes { break }
-                traverse(
-                    element: child,
-                    windowOrigin: windowOrigin,
-                    depth: depth + 1,
-                    maxDepth: maxDepth,
-                    maxNodes: maxNodes,
-                    into: &out
-                )
-            }
-        }
     }
 
     private static func copyString(_ element: AXUIElement, _ attribute: String) -> String? {

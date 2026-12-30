@@ -22,6 +22,13 @@ public protocol DriverBackend: Sendable {
     func listWindows() -> [WindowInfo]
     func observeWindow(selector: WindowSelector, includeAXT: Bool) async throws -> ObservationResult
     func actWindow(selector: WindowSelector, action: String, args: [String: JSONValue]) async throws -> (window: WindowInfo, message: String)
+    func probeAXTree(window: WindowInfo, maxDepth: Int, maxNodes: Int) -> AXProbeResult
+}
+
+public extension DriverBackend {
+    func probeAXTree(window: WindowInfo, maxDepth: Int, maxNodes: Int) -> AXProbeResult {
+        AXTreeExtractor.probe(for: window, maxDepth: maxDepth, maxNodes: maxNodes)
+    }
 }
 
 public struct LiveMacOSBackend: DriverBackend {

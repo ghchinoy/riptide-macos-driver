@@ -39,8 +39,16 @@ private final class MockBackend: DriverBackend, @unchecked Sendable {
     var lastAction: String?
     var lastArgs: [String: JSONValue]?
 
+    var axProbeResult = AXProbeResult(nodes: [
+        AXNode(role: "AXButton", title: "Run", frame: AXFrame(x: 20, y: 30, width: 80, height: 32)),
+    ])
+
     func checkPermissions(prompt: Bool) -> PermissionsReport {
         permissions
+    }
+
+    func probeAXTree(window: WindowInfo, maxDepth: Int, maxNodes: Int) -> AXProbeResult {
+        axProbeResult
     }
 
     func listWindows() -> [WindowInfo] {
@@ -234,5 +242,50 @@ struct DoctorTests {
         #expect(text.contains("/Applications/Rex.app"))
         #expect(text.contains("NOT READY"))
         #expect(text.contains("Reopen Rex"))
+    }
+
+    @Test("Resolves enclosing .app bundle for daemon and GUI terminal paths")
+    func resolvesEnclosingAppBundle() {
+        let rexServer = PermissionsChecker.enclosingAppBundle(
+            forExecutablePath: "/Users/example/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex",
+            pid: 2617
+        )
+        #expect(rexServer?.name == "Rex Server")
+        #expect(rexServer?.bundlePath.hasSuffix("Rex Server.app") == true)
+        #expect(rexServer?.pid == 2617)
+
+        let terminal = PermissionsChecker.enclosingAppBundle(
+            forExecutablePath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+            pid: 42
+        )
+        #expect(terminal?.bundlePath == "/System/Applications/Utilities/Terminal.app")
+
+        let shell = PermissionsChecker.enclosingAppBundle(forExecutablePath: "/bin/zsh", pid: 99)
+        #expect(shell == nil)
+    }
+
+    @Test("Fails doctor readiness when live AX probe returns AXError.apiDisabled")
+    func failsOnAXAPIDisabled() {
+        let backend = MockBackend()
+        backend.permissions = PermissionsReport(
+            accessibility: true,
+            postEvent: true,
+            screenRecording: true,
+            responsibleApp: ResponsibleAppInfo(
+                name: "Rex Server",
+                bundleID: "com.superlogical.rex.server",
+                bundlePath: "/Users/example/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app",
+                pid: 2617
+            ),
+            guidance: []
+        )
+        backend.axProbeResult = AXProbeResult(nodes: [], axErrorCode: -25211, apiDisabled: true)
+
+        let report = DriverDoctor.run(backend: backend)
+        #expect(report.ready == false)
+        let probeCheck = report.checks.first(where: { $0.id == "ax_probe" })
+        #expect(probeCheck?.status == .fail)
+        #expect(probeCheck?.detail.contains("-25211") == true)
+        #expect(probeCheck?.remediation?.contains("Rex Server.app") == true)
     }
 }

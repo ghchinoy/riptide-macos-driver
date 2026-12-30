@@ -65,9 +65,11 @@ public enum PermissionsChecker {
     public static let accessibilitySettingsURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
     public static let screenRecordingSettingsURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
 
-    /// Walks the parent PID chain to locate the enclosing GUI `.app` bundle
-    /// that macOS TCC attributes permissions to when the driver is launched
-    /// from a terminal or host IDE.
+    /// Walks the parent PID chain (using `sysctl` so root-owned intermediate
+    /// processes such as `/usr/bin/login` do not terminate the walk) to locate
+    /// the enclosing `.app` bundle that macOS TCC attributes permissions to when
+    /// the driver is launched from a terminal, background terminal server (e.g.,
+    /// `Rex Server.app`), or host IDE.
     public static func detectResponsibleApp() -> ResponsibleAppInfo? {
         var pid = getpid()
         var visited: Set<Int32> = []
@@ -89,6 +91,9 @@ public enum PermissionsChecker {
                     bundlePath: bundleURL.path,
                     pid: pid
                 )
+            } else if let exePath = executablePath(of: pid),
+                      let bundle = enclosingAppBundle(forExecutablePath: exePath, pid: pid) {
+                outermostApp = bundle
             }
 
             let parent = parentPID(of: pid)
@@ -100,12 +105,47 @@ public enum PermissionsChecker {
         return outermostApp
     }
 
+    /// Resolves the enclosing `.app` bundle for an executable path (e.g.
+    /// `.../Rex Server.app/Contents/MacOS/rex` -> `Rex Server.app`), reading
+    /// `CFBundleIdentifier` and `CFBundleName` from `Info.plist` when present.
+    public static func enclosingAppBundle(forExecutablePath path: String, pid: Int32 = 0) -> ResponsibleAppInfo? {
+        var url = URL(fileURLWithPath: path).standardizedFileURL
+        while url.path != "/" && !url.path.isEmpty {
+            if url.pathExtension == "app" {
+                let bundle = Bundle(url: url)
+                let bundleID = bundle?.bundleIdentifier ?? ""
+                let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                    ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                    ?? url.deletingPathExtension().lastPathComponent
+                return ResponsibleAppInfo(
+                    name: name,
+                    bundleID: bundleID,
+                    bundlePath: url.path,
+                    pid: pid
+                )
+            }
+            let parent = url.deletingLastPathComponent()
+            if parent.path == url.path { break }
+            url = parent
+        }
+        return nil
+    }
+
+    private static func executablePath(of pid: Int32) -> String? {
+        var buf = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let len = proc_pidpath(pid, &buf, UInt32(buf.count))
+        guard len > 0 else { return nil }
+        return String(decoding: buf.prefix(Int(len)), as: UTF8.self)
+    }
+
     private static func parentPID(of pid: Int32) -> Int32 {
-        var info = proc_bsdinfo()
-        let size = MemoryLayout<proc_bsdinfo>.stride
-        let rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(size))
-        guard rc == Int32(size) else { return 0 }
-        return Int32(info.pbi_ppid)
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0, size > 0 else {
+            return 0
+        }
+        return info.kp_eproc.e_ppid
     }
 
     /// Checks macOS Accessibility, Post Event (CGEvent synthesis), and Screen Recording TCC permissions.

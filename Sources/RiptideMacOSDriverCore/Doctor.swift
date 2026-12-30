@@ -205,19 +205,32 @@ public enum DriverDoctor {
             remediation: windows.isEmpty ? "Open at least one macOS application window (e.g. Calculator)." : nil
         ))
 
-        if perms.accessibility, let sampleWin = windows.first {
-            let axNodes = AXTreeExtractor.extract(for: sampleWin, maxDepth: 4, maxNodes: 25)
-            checks.append(DoctorCheck(
-                id: "ax_probe",
-                name: "Live AXUIElement Probe",
-                status: axNodes.isEmpty ? .warn : .pass,
-                detail: "Sampled \(axNodes.count) AX node(s) from \(sampleWin.app)",
-                remediation: axNodes.isEmpty ? "Window '\(sampleWin.app)' exposed 0 AX nodes at depth 4 (some custom-rendered apps only expose minimal AX trees)." : nil
-            ))
+        var axProbeFailed = false
+        if perms.accessibility,
+           let sampleWin = windows.first(where: { $0.bundleID.hasPrefix("com.apple.") }) ?? windows.first {
+            let probe = backend.probeAXTree(window: sampleWin, maxDepth: 6, maxNodes: 25)
+            if probe.apiDisabled {
+                axProbeFailed = true
+                checks.append(DoctorCheck(
+                    id: "ax_probe",
+                    name: "Live AXUIElement Probe",
+                    status: .fail,
+                    detail: "AXError.apiDisabled (\(probe.axErrorCode)) on \(sampleWin.app)",
+                    remediation: "macOS WindowServer rejected AXUIElement queries even though AXIsProcessTrusted() returned true. Add \(targetLabel) in System Settings -> Privacy & Security -> Accessibility (use Cmd+Shift+G in the file picker to paste the exact .app path), then restart it."
+                ))
+            } else {
+                checks.append(DoctorCheck(
+                    id: "ax_probe",
+                    name: "Live AXUIElement Probe",
+                    status: probe.nodes.isEmpty ? .warn : .pass,
+                    detail: "Sampled \(probe.nodes.count) AX node(s) from \(sampleWin.app)",
+                    remediation: probe.nodes.isEmpty ? "Window '\(sampleWin.app)' exposed 0 AX nodes at depth 6 (some custom-rendered apps only expose minimal AX trees)." : nil
+                ))
+            }
         }
 
         return DoctorReport(
-            ready: perms.ready,
+            ready: perms.ready && !axProbeFailed,
             executablePath: exePath,
             responsibleApp: perms.responsibleApp,
             codeSignature: sig,
