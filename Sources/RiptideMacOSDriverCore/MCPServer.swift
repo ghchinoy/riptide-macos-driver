@@ -73,7 +73,7 @@ public struct LiveMacOSBackend: DriverBackend {
 /// and standalone MCP hosts such as Antigravity, Claude Code, Gemini CLI, and Cursor.
 public actor MCPServer {
     public static let serverName = "riptide-macos-driver"
-    public static let serverVersion = "0.1.0"
+    public static let serverVersion = "0.2.0"
     public static let defaultProtocolVersion = "2025-03-26"
 
     private let backend: any DriverBackend

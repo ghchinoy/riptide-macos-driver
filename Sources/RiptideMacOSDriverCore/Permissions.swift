@@ -148,6 +148,24 @@ public enum PermissionsChecker {
         return info.kp_eproc.e_ppid
     }
 
+    /// Returns true only if this exact process has Accessibility, Post Event, and Screen Recording
+    /// trust and WindowServer does not reject live AX queries (`AXError.apiDisabled`).
+    public static func hasLocalExecutionTrust() -> Bool {
+        guard AXIsProcessTrusted(),
+              CGPreflightPostEventAccess(),
+              CGPreflightScreenCaptureAccess() else {
+            return false
+        }
+        let windows = WindowManager.listWindows()
+        if let sampleWin = windows.first(where: { $0.bundleID.hasPrefix("com.apple.") }) ?? windows.first {
+            let probe = AXTreeExtractor.probe(for: sampleWin, maxDepth: 2, maxNodes: 1)
+            if probe.apiDisabled {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Checks macOS Accessibility, Post Event (CGEvent synthesis), and Screen Recording TCC permissions.
     /// When `prompt` is true, invokes macOS system consent prompts for any missing grant.
     public static func check(prompt: Bool = false) -> PermissionsReport {

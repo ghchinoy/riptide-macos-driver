@@ -289,3 +289,56 @@ struct DoctorTests {
         #expect(probeCheck?.remediation?.contains("Rex Server.app") == true)
     }
 }
+
+@Suite("AgentIPC Unix Socket Server & Client")
+struct AgentIPCTests {
+    @Test("Rejects overly long Unix domain socket paths exceeding sun_path")
+    func rejectsOverlongSocketPath() {
+        let tooLong = "/tmp/" + String(repeating: "a", count: 140) + ".sock"
+        #expect(throws: AgentIPCError.self) {
+            _ = try AgentIPC.makeSockAddr(path: tooLong)
+        }
+    }
+
+    @Test("Serves doctor and observe_window MCP JSON-RPC calls over Unix socket")
+    func unixSocketRoundTrip() async throws {
+        let sockDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rmd-test-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sockDir) }
+
+        let sockPath = sockDir.appendingPathComponent("agent.sock").path
+        let backend = MockBackend()
+        let server = AgentSocketServer(socketPath: sockPath, backend: backend)
+        try server.startListening()
+
+        let acceptTask = Task {
+            await server.acceptLoop()
+        }
+        defer {
+            server.stop()
+            acceptTask.cancel()
+        }
+
+        #expect(AgentIPC.canConnect(socketPath: sockPath) == true)
+
+        let docRPC = try AgentIPC.callSingleTool(socketPath: sockPath, toolName: "doctor")
+        let docText = docRPC["result"]?
+            .objectValue?["content"]?
+            .arrayValue?
+            .first?
+            .objectValue?["text"]?
+            .stringValue ?? ""
+        let docData = try JSONDecoder().decode(DoctorReport.self, from: Data(docText.utf8))
+        #expect(docData.ready == true)
+
+        let obsRPC = try AgentIPC.callSingleTool(
+            socketPath: sockPath,
+            toolName: "observe_window",
+            arguments: ["app": .string("com.ghchinoy.elvish"), "include_axt": .bool(true)]
+        )
+        let obsContent = obsRPC["result"]?.objectValue?["content"]?.arrayValue ?? []
+        #expect(obsContent.count == 2)
+        #expect(obsContent[1].objectValue?["type"]?.stringValue == "image")
+    }
+}
