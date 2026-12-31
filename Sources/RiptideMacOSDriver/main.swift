@@ -14,6 +14,7 @@ struct RiptideMacOSDriverCLI {
         let forceDirect = args.contains("--direct")
             || ProcessInfo.processInfo.environment["RIPTIDE_MACOS_DRIVER_DIRECT"] == "1"
         let forceProxy = args.contains("--proxy")
+            || args.contains("--app")
             || ProcessInfo.processInfo.environment["RIPTIDE_MACOS_DRIVER_PROXY"] == "1"
 
         switch command {
@@ -24,13 +25,13 @@ struct RiptideMacOSDriverCLI {
             await runAgentCommand(args: Array(args.dropFirst()), socketPath: socketPath)
 
         case "doctor":
-            await runDoctorCommand(args: args, socketPath: socketPath, forceDirect: forceDirect)
+            await runDoctorCommand(args: args, socketPath: socketPath, forceDirect: forceDirect, forceProxy: forceProxy)
 
         case "setup":
-            await runInteractiveSetup(args: args, socketPath: socketPath, forceDirect: forceDirect)
+            await runInteractiveSetup(args: args, socketPath: socketPath, forceDirect: forceDirect, forceProxy: forceProxy)
 
         case "permissions":
-            await runPermissionsCommand(args: args, socketPath: socketPath, forceDirect: forceDirect)
+            await runPermissionsCommand(args: args, socketPath: socketPath, forceDirect: forceDirect, forceProxy: forceProxy)
 
         case "windows":
             let windows = WindowManager.listWindows()
@@ -132,11 +133,11 @@ struct RiptideMacOSDriverCLI {
         }
     }
 
-    private static func runDoctorCommand(args: [String], socketPath: String, forceDirect: Bool) async {
+    private static func runDoctorCommand(args: [String], socketPath: String, forceDirect: Bool, forceProxy: Bool) async {
         let jsonMode = args.contains("--json")
         let local = DriverDoctor.run()
 
-        if !forceDirect && !local.ready, let appURL = AgentIPC.findAppBundle() {
+        if !forceDirect && (forceProxy || !local.ready), let appURL = AgentIPC.findAppBundle() {
             if let remote: DoctorReport = try? callAgentDecoded(
                 socketPath: socketPath,
                 toolName: "doctor",
@@ -165,12 +166,12 @@ struct RiptideMacOSDriverCLI {
         }
     }
 
-    private static func runPermissionsCommand(args: [String], socketPath: String, forceDirect: Bool) async {
+    private static func runPermissionsCommand(args: [String], socketPath: String, forceDirect: Bool, forceProxy: Bool) async {
         let prompt = args.contains("--prompt")
         let jsonMode = args.contains("--json")
         let local = PermissionsChecker.check(prompt: false)
 
-        if !forceDirect && !local.ready && AgentIPC.findAppBundle() != nil {
+        if !forceDirect && (forceProxy || !local.ready) && AgentIPC.findAppBundle() != nil {
             if let remote: PermissionsReport = try? callAgentDecoded(
                 socketPath: socketPath,
                 toolName: "permissions_status",
@@ -211,10 +212,10 @@ struct RiptideMacOSDriverCLI {
         }
     }
 
-    private static func runInteractiveSetup(args: [String], socketPath: String, forceDirect: Bool) async {
+    private static func runInteractiveSetup(args: [String], socketPath: String, forceDirect: Bool, forceProxy: Bool) async {
         let timeoutSeconds = intOption("--timeout", in: args) ?? 90
         let localInitial = DriverDoctor.run()
-        if localInitial.ready {
+        if !forceProxy && localInitial.ready {
             print(localInitial.formatHuman())
             return
         }
@@ -405,15 +406,15 @@ struct RiptideMacOSDriverCLI {
         riptide-macos-driver \(MCPServer.serverVersion) — Native macOS MCP Desktop Driver for Riptide
 
         Usage:
-          riptide-macos-driver doctor [--direct] [--json]
+          riptide-macos-driver doctor [--direct | --app] [--json]
                                                      Run TCC, responsible-app, codesign, and AX diagnostics (auto-checks Aqua agent)
-          riptide-macos-driver setup [--direct] [--timeout 90]
+          riptide-macos-driver setup [--direct | --app] [--timeout 90]
                                                      Guided interactive macOS TCC setup (opens Settings + polls)
           riptide-macos-driver mcp [--direct | --proxy] [--socket PATH]
                                                      Run MCP stdio server (auto-bridges to Aqua RiptideMacOSDriver.app when needed)
           riptide-macos-driver agent [status | stop] [--socket PATH]
                                                      Run or manage the LaunchServices Aqua helper agent
-          riptide-macos-driver permissions [--direct] [--prompt] [--json]
+          riptide-macos-driver permissions [--direct | --app] [--prompt] [--json]
                                                      Check or prompt for macOS TCC permissions
           riptide-macos-driver windows [--json]      List visible on-screen macOS windows
           riptide-macos-driver --version             Print version

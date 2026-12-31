@@ -127,9 +127,7 @@ public enum DriverDoctor {
     /// Runs a full macOS diagnostic pass covering responsible-app attribution,
     /// code signing stability, all 3 TCC gates, and a live window + AX probe.
     public static func run(backend: any DriverBackend = LiveMacOSBackend()) -> DoctorReport {
-        let exePath = CommandLine.arguments.first.map {
-            URL(fileURLWithPath: $0).standardizedFileURL.path
-        } ?? ""
+        let exePath = PermissionsChecker.currentExecutablePath()
         let sig = inspectCodeSignature(path: exePath)
         let perms = backend.checkPermissions(prompt: false)
         let windows = backend.listWindows()

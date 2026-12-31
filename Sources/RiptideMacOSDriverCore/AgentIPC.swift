@@ -90,9 +90,10 @@ public enum AgentIPC {
 
     /// Locates the `RiptideMacOSDriver.app` bundle used for LaunchServices activation.
     public static func findAppBundle(
-        executablePath: String? = CommandLine.arguments.first,
+        executablePath: String? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> URL? {
+        let effectiveExe = executablePath ?? PermissionsChecker.currentExecutablePath()
         var candidates: [URL] = []
 
         if let envApp = environment["RIPTIDE_MACOS_DRIVER_APP"]?
@@ -101,8 +102,8 @@ public enum AgentIPC {
             candidates.append(URL(fileURLWithPath: envApp))
         }
 
-        if let exe = executablePath, !exe.isEmpty {
-            let resolved = URL(fileURLWithPath: exe).resolvingSymlinksInPath()
+        if !effectiveExe.isEmpty {
+            let resolved = URL(fileURLWithPath: effectiveExe).resolvingSymlinksInPath()
             if let info = PermissionsChecker.enclosingAppBundle(forExecutablePath: resolved.path) {
                 candidates.append(URL(fileURLWithPath: info.bundlePath))
             }
@@ -483,9 +484,7 @@ public final class AgentSocketServer: @unchecked Sendable {
     }
 
     private func writeMetadata() {
-        let exe = CommandLine.arguments.first.map {
-            URL(fileURLWithPath: $0).standardizedFileURL.path
-        } ?? ""
+        let exe = PermissionsChecker.currentExecutablePath()
         let bundle = PermissionsChecker.enclosingAppBundle(forExecutablePath: exe)?.bundlePath ?? ""
         let meta = AgentMetadata(
             pid: getpid(),

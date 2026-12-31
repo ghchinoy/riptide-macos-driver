@@ -341,4 +341,11 @@ struct AgentIPCTests {
         #expect(obsContent.count == 2)
         #expect(obsContent[1].objectValue?["type"]?.stringValue == "image")
     }
+
+    @Test("Resolves currentExecutablePath to a real non-empty path without CWD corruption")
+    func resolvesCurrentExecutablePath() {
+        let exe = PermissionsChecker.currentExecutablePath()
+        #expect(!exe.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: exe))
+    }
 }

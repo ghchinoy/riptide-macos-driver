@@ -131,6 +131,19 @@ public enum PermissionsChecker {
         return nil
     }
 
+    /// Returns the canonical path of the currently executing binary via `proc_pidpath(getpid())`,
+    /// avoiding bogus CWD-relative paths when invoked by bare name via `PATH`.
+    public static func currentExecutablePath() -> String {
+        if let realPath = executablePath(of: getpid()), !realPath.isEmpty {
+            return URL(fileURLWithPath: realPath).resolvingSymlinksInPath().path
+        }
+        if let bundleExe = Bundle.main.executableURL {
+            return bundleExe.resolvingSymlinksInPath().path
+        }
+        let arg0 = CommandLine.arguments.first ?? ""
+        return arg0.isEmpty ? "" : URL(fileURLWithPath: arg0).standardizedFileURL.path
+    }
+
     private static func executablePath(of pid: Int32) -> String? {
         var buf = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let len = proc_pidpath(pid, &buf, UInt32(buf.count))

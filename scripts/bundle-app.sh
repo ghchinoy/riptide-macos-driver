@@ -16,7 +16,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="RiptideMacOSDriver.app"
 BUNDLE_ID="com.ghchinoy.riptide-macos-driver"
-RAW_VERSION="${VERSION:-0.2.0}"
+RAW_VERSION="${VERSION:-0.2.1}"
 CLEAN_VERSION="${RAW_VERSION#v}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 APP_DIR="$OUT_DIR/$APP_NAME"
