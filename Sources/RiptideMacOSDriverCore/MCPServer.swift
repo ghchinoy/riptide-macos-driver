@@ -23,15 +23,51 @@ public protocol DriverBackend: Sendable {
     func observeWindow(selector: WindowSelector, includeAXT: Bool) async throws -> ObservationResult
     func actWindow(selector: WindowSelector, action: String, args: [String: JSONValue]) async throws -> (window: WindowInfo, message: String)
     func probeAXTree(window: WindowInfo, maxDepth: Int, maxNodes: Int) -> AXProbeResult
+    func resolveWindow(selector: WindowSelector) async throws -> WindowInfo
+    func startRecording(window: WindowInfo, outputPath: String, fps: Int) async throws -> RecordingResult
+    func stopRecording() async throws -> RecordingResult
 }
 
 public extension DriverBackend {
     func probeAXTree(window: WindowInfo, maxDepth: Int, maxNodes: Int) -> AXProbeResult {
         AXTreeExtractor.probe(for: window, maxDepth: maxDepth, maxNodes: maxNodes)
     }
+
+    func resolveWindow(selector: WindowSelector) async throws -> WindowInfo {
+        try WindowManager.selectWindow(from: listWindows(), selector: selector)
+    }
+
+    func startRecording(window: WindowInfo, outputPath: String, fps: Int) async throws -> RecordingResult {
+        RecordingResult(
+            ok: true,
+            outputPath: outputPath,
+            windowID: window.windowID,
+            app: window.app,
+            width: Int(window.width.rounded()),
+            height: Int(window.height.rounded()),
+            frames: 0,
+            dropped: 0
+        )
+    }
+
+    func stopRecording() async throws -> RecordingResult {
+        RecordingResult(
+            ok: true,
+            outputPath: "",
+            windowID: 0,
+            app: "",
+            width: 0,
+            height: 0,
+            frames: 0,
+            dropped: 0
+        )
+    }
 }
 
-public struct LiveMacOSBackend: DriverBackend {
+public final class LiveMacOSBackend: DriverBackend, @unchecked Sendable {
+    private let recorderLock = NSLock()
+    private var activeRecorder: WindowVideoRecorder?
+
     public init() {}
 
     public func checkPermissions(prompt: Bool) -> PermissionsReport {
@@ -42,24 +78,26 @@ public struct LiveMacOSBackend: DriverBackend {
         WindowManager.listWindows()
     }
 
-    public func observeWindow(selector: WindowSelector, includeAXT: Bool) async throws -> ObservationResult {
+    public func resolveWindow(selector: WindowSelector) async throws -> WindowInfo {
         let windows = WindowManager.listWindows()
-        let window: WindowInfo
         do {
             // Avoid matching unrelated IDE window titles (e.g. "elvish" in Zed) before trying to launch the real app.
-            window = try WindowManager.selectWindow(
+            return try WindowManager.selectWindow(
                 from: windows,
                 selector: selector,
                 allowTitleMatch: selector.app == nil
             )
         } catch WindowManagerError.windowNotFound where selector.app != nil {
             do {
-                window = try await WindowManager.launchAndWaitForWindow(appQuery: selector.app!)
+                return try await WindowManager.launchAndWaitForWindow(appQuery: selector.app!)
             } catch {
-                // Fall back to title match if the query actually referred to a specific window title.
-                window = try WindowManager.selectWindow(from: WindowManager.listWindows(), selector: selector, allowTitleMatch: true)
+                return try WindowManager.selectWindow(from: WindowManager.listWindows(), selector: selector, allowTitleMatch: true)
             }
         }
+    }
+
+    public func observeWindow(selector: WindowSelector, includeAXT: Bool) async throws -> ObservationResult {
+        let window = try await resolveWindow(selector: selector)
         let png = try await ScreenCapture.captureWindowPNG(window: window)
         let ax = includeAXT ? AXTreeExtractor.extract(for: window) : nil
         return ObservationResult(window: window, pngData: png, axTree: ax)
@@ -70,10 +108,49 @@ public struct LiveMacOSBackend: DriverBackend {
         action: String,
         args: [String: JSONValue]
     ) async throws -> (window: WindowInfo, message: String) {
-        let windows = WindowManager.listWindows()
-        let window = try WindowManager.selectWindow(from: windows, selector: selector)
+        let window = try await resolveWindow(selector: selector)
         let msg = try await InputController.execute(action: action, args: args, window: window)
         return (window, msg)
+    }
+
+    public func startRecording(window: WindowInfo, outputPath: String, fps: Int) async throws -> RecordingResult {
+        if let existing = takeRecorder() {
+            _ = try? await existing.stop()
+        }
+        let recorder = try WindowVideoRecorder(window: window, outputPath: outputPath, fps: fps)
+        try await recorder.start()
+        setRecorder(recorder)
+        return RecordingResult(
+            ok: true,
+            outputPath: recorder.outputURL.path,
+            windowID: window.windowID,
+            app: window.app,
+            width: recorder.width,
+            height: recorder.height,
+            frames: 0,
+            dropped: 0
+        )
+    }
+
+    public func stopRecording() async throws -> RecordingResult {
+        guard let recorder = takeRecorder() else {
+            return RecordingResult(ok: true, outputPath: "", windowID: 0, app: "", width: 0, height: 0, frames: 0, dropped: 0)
+        }
+        return try await recorder.stop()
+    }
+
+    private func setRecorder(_ recorder: WindowVideoRecorder) {
+        recorderLock.lock()
+        activeRecorder = recorder
+        recorderLock.unlock()
+    }
+
+    private func takeRecorder() -> WindowVideoRecorder? {
+        recorderLock.lock()
+        let current = activeRecorder
+        activeRecorder = nil
+        recorderLock.unlock()
+        return current
     }
 }
 
@@ -82,7 +159,7 @@ public struct LiveMacOSBackend: DriverBackend {
 /// and standalone MCP hosts such as Antigravity, Claude Code, Gemini CLI, and Cursor.
 public actor MCPServer {
     public static let serverName = "riptide-macos-driver"
-    public static let serverVersion = "0.2.2"
+    public static let serverVersion = "0.3.0"
     public static let defaultProtocolVersion = "2025-03-26"
 
     private let backend: any DriverBackend
@@ -163,6 +240,7 @@ public actor MCPServer {
                 FileHandle.standardOutput.write(Data((reply + "\n").utf8))
             }
         }
+        _ = try? await backend.stopRecording()
     }
 
     private func dispatchTool(name: String, args: [String: JSONValue]) async -> JSONValue {
@@ -244,6 +322,20 @@ public actor MCPServer {
                     app: window.app
                 )
                 return textToolResult(encodeCodable(payload), isError: false)
+
+            case "start_recording":
+                guard let outputPath = args["output_path"]?.stringValue, !outputPath.isEmpty else {
+                    return textToolResult("output_path is required", isError: true)
+                }
+                let fps = args["fps"]?.intValue ?? 10
+                let selector = parseSelector(args: args)
+                let window = try await backend.resolveWindow(selector: selector)
+                let res = try await backend.startRecording(window: window, outputPath: outputPath, fps: fps)
+                return textToolResult(encodeCodable(res), isError: false)
+
+            case "stop_recording":
+                let res = try await backend.stopRecording()
+                return textToolResult(encodeCodable(res), isError: false)
 
             default:
                 return textToolResult("Unknown tool: \(name)", isError: true)
@@ -358,19 +450,44 @@ public actor MCPServer {
         ]),
         .object([
             "name": .string("act_window"),
-            "description": .string("Dispatch a Gemini ENVIRONMENT_DESKTOP action (click, double_click, triple_click, right_click, type, press_key, hotkey, scroll, drag_and_drop, move, wait) to a macOS application window using CGEvent."),
+            "description": .string("Dispatch a Gemini ENVIRONMENT_DESKTOP or direct Accessibility action (click, ax_press, ax_set_value, double_click, triple_click, right_click, type, press_key, hotkey, scroll, drag_and_drop, move, wait) to a macOS application window."),
             "annotations": .object(["destructiveHint": .bool(true)]),
             "inputSchema": .object([
                 "type": .string("object"),
                 "required": .array([.string("action")]),
                 "properties": .object([
-                    "action": .object(["type": .string("string"), "description": .string("Desktop action name")]),
-                    "args": .object(["type": .string("object"), "description": .string("Window-relative pixel arguments for the action")]),
+                    "action": .object(["type": .string("string"), "description": .string("Desktop or Accessibility action name")]),
+                    "args": .object(["type": .string("object"), "description": .string("Window-relative pixel or Accessibility target arguments")]),
                     "capture_id": .object(["type": .string("string"), "description": .string("Optional capture_id from observe_window to pin the target window")]),
                     "window_id": .object(["type": .string("integer"), "description": .string("Optional explicit CGWindowID")]),
                     "pid": .object(["type": .string("integer"), "description": .string("Optional explicit PID")]),
                     "app": .object(["type": .string("string"), "description": .string("Optional target application name or bundle ID")]),
                 ]),
+            ]),
+        ]),
+        .object([
+            "name": .string("start_recording"),
+            "description": .string("Start native ScreenCaptureKit SCStream H.264 MP4 recording of the targeted macOS window."),
+            "annotations": .object(["destructiveHint": .bool(true)]),
+            "inputSchema": .object([
+                "type": .string("object"),
+                "required": .array([.string("output_path")]),
+                "properties": .object([
+                    "output_path": .object(["type": .string("string"), "description": .string("Destination .mp4 file path (typically sessions/<id>/session.mp4)")]),
+                    "fps": .object(["type": .string("integer"), "description": .string("Target frame rate (1-30, default 10)")]),
+                    "window_id": .object(["type": .string("integer"), "description": .string("Optional explicit CGWindowID")]),
+                    "pid": .object(["type": .string("integer"), "description": .string("Optional explicit PID")]),
+                    "app": .object(["type": .string("string"), "description": .string("Optional target application name or bundle ID")]),
+                ]),
+            ]),
+        ]),
+        .object([
+            "name": .string("stop_recording"),
+            "description": .string("Stop active SCStream window recording, finalize session.mp4, and return frame count."),
+            "annotations": .object(["destructiveHint": .bool(true)]),
+            "inputSchema": .object([
+                "type": .string("object"),
+                "properties": .object([:]),
             ]),
         ]),
     ]

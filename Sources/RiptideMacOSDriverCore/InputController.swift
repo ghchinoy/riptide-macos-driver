@@ -8,6 +8,7 @@ import Foundation
 public enum InputError: Error, LocalizedError, Sendable {
     case accessibilityDenied
     case postEventDenied
+    case axTargetNotFound(String)
     case missingArgument(String)
     case unsupportedAction(String)
     case unknownKey(String)
@@ -16,9 +17,11 @@ public enum InputError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .accessibilityDenied:
-            return "Accessibility permission is not granted. Enable Accessibility in System Settings -> Privacy & Security -> Accessibility for the terminal running riptide (e.g. /Applications/Rex.app) or RiptideMacOSDriver.app, then retry."
+            return "Accessibility permission is not granted. Enable Accessibility in System Settings -> Privacy & Security -> Accessibility for RiptideMacOSDriver.app, then retry."
         case .postEventDenied:
-            return "macOS CGEvent Post Event access is denied (CGPreflightPostEventAccess=false). Toggle Accessibility off and back on for your terminal (/Applications/Rex.app) and RiptideMacOSDriver.app in System Settings -> Privacy & Security -> Accessibility, then restart the terminal."
+            return "macOS CGEvent Post Event access is denied (CGPreflightPostEventAccess=false). Enable Accessibility for RiptideMacOSDriver.app and restart the agent (`riptide-macos-driver agent stop`)."
+        case .axTargetNotFound(let detail):
+            return "Accessibility target not found: \(detail)"
         case .missingArgument(let name):
             return "Missing required argument: \(name)"
         case .unsupportedAction(let action):
@@ -118,7 +121,34 @@ public enum KeyMap {
 }
 
 public enum InputController {
-    /// Executes a Riptide ENVIRONMENT_DESKTOP action against `window` using macOS CGEvent.
+    /// Accessibility roles safe for direct `AXPress` without stealing window focus
+    /// (excludes text fields/containers where pointer focus placement is required).
+    private static let axFirstPressRoles: Set<String> = [
+        "AXButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXSwitch",
+        "AXTab",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXMenuItem",
+        "AXDisclosureTriangle",
+        "AXIncrementor",
+        "AXLink",
+    ]
+
+    private static let axTextRoles: Set<String> = [
+        "AXTextField",
+        "AXTextArea",
+        "AXSearchField",
+        "AXSecureTextField",
+        "AXComboBox",
+    ]
+
+    /// Executes a Riptide `ENVIRONMENT_DESKTOP` or explicit Accessibility action against `window`.
+    /// By default (`ax_first != false`), standard `click` on discrete interactive controls
+    /// uses non-focus-stealing `AXPress`, and `type` attempts `AXSetValue` on settable empty
+    /// (or `replace: true`) text controls before activating the window for `CGEvent` input.
     public static func execute(
         action: String,
         args: [String: JSONValue],
@@ -128,20 +158,62 @@ public enum InputController {
             throw InputError.accessibilityDenied
         }
 
-        // Focus-loss safety guard: ensure target process is alive, raised, and frontmost.
+        let lower = action.lowercased()
+        let axFirst = args["ax_first"]?.boolValue ?? (args["focus"]?.boolValue != true)
+
+        // 1. Explicit Accessibility-only actions (never activate or steal focus).
+        switch lower {
+        case "ax_press":
+            if let pressed = try tryTargetedAXPress(pid: window.pid, window: window, args: args) {
+                try await Task.sleep(for: .milliseconds(120))
+                return "ax_pressed \(pressed)"
+            }
+            throw InputError.axTargetNotFound("no AXPress-capable element matched \(args)")
+
+        case "ax_set_value":
+            guard let text = args["text"]?.stringValue else {
+                throw InputError.missingArgument("text")
+            }
+            if let updated = tryAXSetValue(pid: window.pid, window: window, args: args, text: text, onlyIfEmpty: false) {
+                try await Task.sleep(for: .milliseconds(120))
+                return "ax_set_value \(updated) (\(text.count) chars)"
+            }
+            throw InputError.axTargetNotFound("no settable AXValue element matched")
+
+        case "click", "left_click":
+            let pt = try point(args: args, window: window)
+            if axFirst, let pressed = tryAXPress(pid: window.pid, screenPoint: pt, restrictToControls: true) {
+                try await Task.sleep(for: .milliseconds(120))
+                return "ax_pressed \(pressed) at (\(Int(pt.x)), \(Int(pt.y)))"
+            }
+
+        case "type", "type_text":
+            if axFirst,
+               let text = args["text"]?.stringValue,
+               args["press_enter"]?.boolValue != true {
+                let replace = args["replace"]?.boolValue ?? false
+                if let updated = tryAXSetValue(pid: window.pid, window: window, args: args, text: text, onlyIfEmpty: !replace) {
+                    try await Task.sleep(for: .milliseconds(120))
+                    return "ax_set_value \(updated) (\(text.count) chars)"
+                }
+            }
+
+        default:
+            break
+        }
+
+        // 2. Focus-guarded CGEvent path for pointer/keyboard/canvas/drag interactions.
         try await WindowManager.activateProcess(pid: window.pid, windowTitle: window.title)
         try await Task.sleep(for: .milliseconds(60))
 
         let canPostEvents = CGPreflightPostEventAccess()
 
         let result: String
-        switch action.lowercased() {
+        switch lower {
         case "click", "left_click":
             let pt = try point(args: args, window: window)
-            // Prefer native AXPress when clicking standard macOS controls without
-            // Post Event access (works even in background without hijacking cursor).
             if !canPostEvents {
-                if let pressed = tryAXPress(pid: window.pid, screenPoint: pt) {
+                if let pressed = tryAXPress(pid: window.pid, screenPoint: pt, restrictToControls: false) {
                     result = "ax_pressed \(pressed) at (\(Int(pt.x)), \(Int(pt.y)))"
                 } else {
                     throw InputError.postEventDenied
@@ -292,32 +364,78 @@ public enum InputController {
         return result
     }
 
-    /// Attempts a direct Accessibility `AXPress` at `screenPoint` on `pid`
-    /// (walking up to 3 parent nodes if the leaf element is a static label inside a button).
-    private static func tryAXPress(pid: Int32, screenPoint: CGPoint) -> String? {
-        let appElement = AXUIElementCreateApplication(pid)
-        var hitRef: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(appElement, Float(screenPoint.x), Float(screenPoint.y), &hitRef) == .success,
-              var current = hitRef else {
+    private static func tryTargetedAXPress(pid: Int32, window: WindowInfo, args: [String: JSONValue]) throws -> String? {
+        if args["x"]?.doubleValue != nil, args["y"]?.doubleValue != nil {
+            let pt = try point(args: args, window: window)
+            if let hit = tryAXPress(pid: pid, screenPoint: pt, restrictToControls: false) {
+                return hit
+            }
+        }
+        let query = args["identifier"]?.stringValue ?? args["label"]?.stringValue ?? args["title"]?.stringValue
+        guard let q = query?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty else {
             return nil
         }
+        let appElement = AXUIElementCreateApplication(pid)
+        let searchRoot = targetWindowElement(appElement: appElement, window: window) ?? appElement
+        guard let match = findAXElement(root: searchRoot, query: q, roleFilter: args["role"]?.stringValue) else {
+            return nil
+        }
+        if performAXPress(match) {
+            return describeAXElement(match)
+        }
+        return nil
+    }
+
+    /// Attempts direct `kAXValueAttribute` write without activating the window.
+    private static func tryAXSetValue(
+        pid: Int32,
+        window: WindowInfo,
+        args: [String: JSONValue],
+        text: String,
+        onlyIfEmpty: Bool
+    ) -> String? {
+        let appElement = AXUIElementCreateApplication(pid)
+        let searchRoot = targetWindowElement(appElement: appElement, window: window) ?? appElement
+        var target: AXUIElement?
+
+        if let x = args["x"]?.doubleValue, let y = args["y"]?.doubleValue {
+            let pt = window.toScreenPoint(localX: x, localY: y)
+            var hitRef: AXUIElement?
+            if AXUIElementCopyElementAtPosition(appElement, Float(pt.x), Float(pt.y), &hitRef) == .success {
+                target = hitRef
+            }
+        }
+        if target == nil, let q = (args["identifier"]?.stringValue ?? args["label"]?.stringValue ?? args["title"]?.stringValue) {
+            target = findAXElement(root: searchRoot, query: q, roleFilter: args["role"]?.stringValue)
+        }
+        if target == nil {
+            var focusedRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+               let focusedRef,
+               CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
+                target = (focusedRef as! AXUIElement)
+            }
+        }
+        if target == nil {
+            target = findFirstEditableAXElement(root: searchRoot)
+        }
+
+        guard var current = target else { return nil }
 
         for _ in 0..<4 {
-            var actionsRef: CFArray?
-            if AXUIElementCopyActionNames(current, &actionsRef) == .success,
-               let actions = actionsRef as? [String],
-               actions.contains(kAXPressAction as String) {
-                if AXUIElementPerformAction(current, kAXPressAction as CFString) == .success {
-                    var labelRef: CFTypeRef?
-                    var label = "AXElement"
-                    if AXUIElementCopyAttributeValue(current, kAXDescriptionAttribute as CFString, &labelRef) == .success,
-                       let s = labelRef as? String, !s.isEmpty {
-                        label = s
-                    } else if AXUIElementCopyAttributeValue(current, kAXTitleAttribute as CFString, &labelRef) == .success,
-                              let s = labelRef as? String, !s.isEmpty {
-                        label = s
+            let role = axString(current, kAXRoleAttribute) ?? ""
+            var settable = DarwinBoolean(false)
+            if axTextRoles.contains(role),
+               AXUIElementIsAttributeSettable(current, kAXValueAttribute as CFString, &settable) == .success,
+               settable.boolValue {
+                if onlyIfEmpty {
+                    let existing = axString(current, kAXValueAttribute) ?? ""
+                    if !existing.isEmpty {
+                        return nil
                     }
-                    return label
+                }
+                if AXUIElementSetAttributeValue(current, kAXValueAttribute as CFString, text as CFTypeRef) == .success {
+                    return describeAXElement(current)
                 }
             }
             var parentRef: CFTypeRef?
@@ -329,6 +447,139 @@ public enum InputController {
             current = (parentRef as! AXUIElement)
         }
         return nil
+    }
+
+    /// Attempts a direct Accessibility `AXPress` at `screenPoint` on `pid`
+    /// (walking up to 3 parent nodes if the leaf element is a static label inside a button).
+    private static func tryAXPress(pid: Int32, screenPoint: CGPoint, restrictToControls: Bool) -> String? {
+        let appElement = AXUIElementCreateApplication(pid)
+        var hitRef: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(appElement, Float(screenPoint.x), Float(screenPoint.y), &hitRef) == .success,
+              var current = hitRef else {
+            return nil
+        }
+
+        for _ in 0..<4 {
+            let role = axString(current, kAXRoleAttribute) ?? ""
+            if restrictToControls && !axFirstPressRoles.contains(role) {
+                var parentRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                      let parentRef,
+                      CFGetTypeID(parentRef) == AXUIElementGetTypeID() else {
+                    break
+                }
+                current = (parentRef as! AXUIElement)
+                continue
+            }
+            if performAXPress(current) {
+                return describeAXElement(current)
+            }
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
+                  let parentRef,
+                  CFGetTypeID(parentRef) == AXUIElementGetTypeID() else {
+                break
+            }
+            current = (parentRef as! AXUIElement)
+        }
+        return nil
+    }
+
+    private static func performAXPress(_ element: AXUIElement) -> Bool {
+        var actionsRef: CFArray?
+        guard AXUIElementCopyActionNames(element, &actionsRef) == .success,
+              let actions = actionsRef as? [String],
+              actions.contains(kAXPressAction as String) else {
+            return false
+        }
+        return AXUIElementPerformAction(element, kAXPressAction as CFString) == .success
+    }
+
+    private static func targetWindowElement(appElement: AXUIElement, window: WindowInfo) -> AXUIElement? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &value) == .success,
+              let axWindows = value as? [AXUIElement],
+              !axWindows.isEmpty else {
+            return nil
+        }
+        if !window.title.isEmpty,
+           let byTitle = axWindows.first(where: { axString($0, kAXTitleAttribute) == window.title }) {
+            return byTitle
+        }
+        return axWindows.first
+    }
+
+    private static func findAXElement(root: AXUIElement, query: String, roleFilter: String?) -> AXUIElement? {
+        let needle = query.lowercased()
+        var queue: [AXUIElement] = [root]
+        var head = 0
+        while head < queue.count && head < 400 {
+            let el = queue[head]
+            head += 1
+
+            let role = axString(el, kAXRoleAttribute) ?? ""
+            let roleMatches = (roleFilter == nil || roleFilter == role)
+            if roleMatches {
+                let ident = axString(el, kAXIdentifierAttribute)?.lowercased()
+                let title = axString(el, kAXTitleAttribute)?.lowercased()
+                let desc = axString(el, kAXDescriptionAttribute)?.lowercased()
+                if ident == needle || title == needle || desc == needle {
+                    return el
+                }
+            }
+
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children {
+                    if queue.count >= 400 { break }
+                    queue.append(child)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func findFirstEditableAXElement(root: AXUIElement) -> AXUIElement? {
+        var queue: [AXUIElement] = [root]
+        var head = 0
+        while head < queue.count && head < 400 {
+            let el = queue[head]
+            head += 1
+
+            let role = axString(el, kAXRoleAttribute) ?? ""
+            var settable = DarwinBoolean(false)
+            if axTextRoles.contains(role),
+               AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success,
+               settable.boolValue {
+                return el
+            }
+
+            var childrenRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+               let children = childrenRef as? [AXUIElement] {
+                for child in children {
+                    if queue.count >= 400 { break }
+                    queue.append(child)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func axString(_ element: AXUIElement, _ attribute: String) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &ref) == .success else {
+            return nil
+        }
+        return ref as? String
+    }
+
+    private static func describeAXElement(_ element: AXUIElement) -> String {
+        if let desc = axString(element, kAXDescriptionAttribute), !desc.isEmpty { return desc }
+        if let title = axString(element, kAXTitleAttribute), !title.isEmpty { return title }
+        if let ident = axString(element, kAXIdentifierAttribute), !ident.isEmpty { return ident }
+        return axString(element, kAXRoleAttribute) ?? "AXElement"
     }
 
     private static func point(args: [String: JSONValue], window: WindowInfo) throws -> CGPoint {

@@ -98,4 +98,6 @@ agy mcp add riptide-macos riptide-macos-driver mcp
 | `doctor` | Yes | Run full TCC, responsible parent app, code-signature stability, window enumeration, and live AX probe diagnostics. |
 | `list_windows` | Yes | List visible on-screen macOS windows (`window_id`, `pid`, `app`, `bundle_id`, `title`, bounds, `is_frontmost`). |
 | `observe_window` | Yes | Capture window PNG `ImageContent`, logical dimensions, `capture_id`, and optional `AXUIElement` tree (`include_axt: true`). |
-| `act_window` | No | Execute `ENVIRONMENT_DESKTOP` actions (`click`, `double_click`, `triple_click`, `right_click`, `middle_click`, `mouse_down`, `mouse_up`, `move`, `drag_and_drop`, `type`, `press_key`, `key_down`, `key_up`, `hotkey`, `scroll`, `wait`). |
+| `act_window` | No | Execute `ENVIRONMENT_DESKTOP` or direct AX-first actions (`click`, `ax_press`, `ax_set_value`, `double_click`, `triple_click`, `right_click`, `middle_click`, `mouse_down`, `mouse_up`, `move`, `drag_and_drop`, `type`, `press_key`, `key_down`, `key_up`, `hotkey`, `scroll`, `wait`). |
+| `start_recording` | No | Start native `ScreenCaptureKit` (`SCStream`) + `AVAssetWriter` H.264 MP4 recording (`session.mp4`) of the target window. |
+| `stop_recording` | No | Stop active `SCStream` window recording, finalize `session.mp4`, and return recorded frame count. |

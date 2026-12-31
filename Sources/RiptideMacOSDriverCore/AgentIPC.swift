@@ -539,5 +539,6 @@ public final class AgentSocketServer: @unchecked Sendable {
                 break
             }
         }
+        _ = try? await backend.stopRecording()
     }
 }

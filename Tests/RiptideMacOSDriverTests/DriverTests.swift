@@ -38,6 +38,8 @@ private final class MockBackend: DriverBackend, @unchecked Sendable {
     var lastActSelector: WindowSelector?
     var lastAction: String?
     var lastArgs: [String: JSONValue]?
+    var recordingOutputPath: String?
+    var recordingFPS: Int?
 
     var axProbeResult = AXProbeResult(nodes: [
         AXNode(role: "AXButton", title: "Run", frame: AXFrame(x: 20, y: 30, width: 80, height: 32)),
@@ -49,6 +51,38 @@ private final class MockBackend: DriverBackend, @unchecked Sendable {
 
     func probeAXTree(window: WindowInfo, maxDepth: Int, maxNodes: Int) -> AXProbeResult {
         axProbeResult
+    }
+
+    func resolveWindow(selector: WindowSelector) async throws -> WindowInfo {
+        try WindowManager.selectWindow(from: windows, selector: selector)
+    }
+
+    func startRecording(window: WindowInfo, outputPath: String, fps: Int) async throws -> RecordingResult {
+        recordingOutputPath = outputPath
+        recordingFPS = fps
+        return RecordingResult(
+            ok: true,
+            outputPath: outputPath,
+            windowID: window.windowID,
+            app: window.app,
+            width: Int(window.width.rounded()),
+            height: Int(window.height.rounded()),
+            frames: 0,
+            dropped: 0
+        )
+    }
+
+    func stopRecording() async throws -> RecordingResult {
+        RecordingResult(
+            ok: true,
+            outputPath: recordingOutputPath ?? "",
+            windowID: 101,
+            app: "Elvish",
+            width: 1200,
+            height: 800,
+            frames: 24,
+            dropped: 0
+        )
     }
 
     func listWindows() -> [WindowInfo] {
@@ -158,12 +192,25 @@ struct MCPServerTests {
         let notifReply = await server.handleLine(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         #expect(notifReply == nil)
 
-        // 3. tools/list returns 5 tools
+        // 3. tools/list returns 7 tools
         let listReply = await server.handleLine(#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
         let listJSON = try decode(listReply)
         let tools = listJSON["result"]?.objectValue?["tools"]?.arrayValue ?? []
         let names = Set(tools.compactMap { $0.objectValue?["name"]?.stringValue })
-        #expect(names == Set(["doctor", "permissions_status", "list_windows", "observe_window", "act_window"]))
+        #expect(names == Set(["doctor", "permissions_status", "list_windows", "observe_window", "act_window", "start_recording", "stop_recording"]))
+
+        // 5b. start_recording and stop_recording dispatch cleanly
+        let recStartReply = await server.handleLine(#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"start_recording","arguments":{"app":"com.ghchinoy.elvish","output_path":"/tmp/session.mp4","fps":12}}}"#)
+        let recStartJSON = try decode(recStartReply)
+        #expect(recStartJSON["result"]?.objectValue?["isError"]?.boolValue == false)
+        #expect(backend.recordingOutputPath == "/tmp/session.mp4")
+        #expect(backend.recordingFPS == 12)
+
+        let recStopReply = await server.handleLine(#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"stop_recording","arguments":{}}}"#)
+        let recStopJSON = try decode(recStopReply)
+        let recStopText = recStopJSON["result"]?.objectValue?["content"]?.arrayValue?.first?.objectValue?["text"]?.stringValue ?? ""
+        let recStopMeta = try decode(recStopText)
+        #expect(recStopMeta["frames"]?.intValue == 24)
 
         // 3b. doctor tool returns structured checks
         let docReply = await server.handleLine(#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"doctor","arguments":{}}}"#)
