@@ -160,8 +160,13 @@ public enum WindowManager {
     }
 
     /// Deterministically selects a window from `windows` using priority:
-    /// `window_id` > `pid` > `app` (exact bundleID/name, then substring) > frontmost window.
-    public static func selectWindow(from windows: [WindowInfo], selector: WindowSelector) throws -> WindowInfo {
+    /// `window_id` > `pid` > `app` (exact bundleID/name, then bundleID/app substring,
+    /// and optionally window title substring) > frontmost window.
+    public static func selectWindow(
+        from windows: [WindowInfo],
+        selector: WindowSelector,
+        allowTitleMatch: Bool = true
+    ) throws -> WindowInfo {
         if let wid = selector.windowID {
             if let match = windows.first(where: { $0.windowID == wid }) {
                 return match
@@ -186,14 +191,22 @@ public enum WindowManager {
             if let best = exact.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
                 return best
             }
-            // 2. Case-insensitive substring match on bundle ID, app name, or window title.
-            let partial = windows.filter {
-                $0.bundleID.lowercased().contains(q)
-                    || $0.app.lowercased().contains(q)
-                    || $0.title.lowercased().contains(q)
+            // 2. Case-insensitive substring match on bundle ID or app name (prefer this
+            // over window title so an IDE editing "elvish-app" doesn't hijack "Elvish").
+            let appPartial = windows.filter {
+                $0.bundleID.lowercased().contains(q) || $0.app.lowercased().contains(q)
             }
-            if let best = partial.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+            if let best = appPartial.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
                 return best
+            }
+            // 3. Optional substring match on window title.
+            if allowTitleMatch {
+                let titlePartial = windows.filter {
+                    $0.title.lowercased().contains(q)
+                }
+                if let best = titlePartial.max(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+                    return best
+                }
             }
             throw WindowManagerError.windowNotFound("app=\(appQuery)")
         }
@@ -231,8 +244,11 @@ public enum WindowManager {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             let windows = listWindows()
-            if let found = try? selectWindow(from: windows, selector: selector) {
-                return found
+            if let found = try? selectWindow(from: windows, selector: selector, allowTitleMatch: false) {
+                // Allow freshly launched SwiftUI/Flutter/WebKit windows one frame (~350ms)
+                // to finish initial layout and populate their Accessibility subtree.
+                try? await Task.sleep(for: .milliseconds(350))
+                return listWindows().first(where: { $0.windowID == found.windowID }) ?? found
             }
             try await Task.sleep(for: .milliseconds(200))
         }

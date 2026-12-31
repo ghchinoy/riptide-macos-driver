@@ -86,6 +86,18 @@ struct WindowManagerTests {
         #expect(win.windowID == 2)
     }
 
+    @Test("Does not let IDE window title hijack app selector when allowTitleMatch is false")
+    func skipsTitleMatchWhenLaunchingApp() {
+        let windowsWithZed = [
+            WindowInfo(windowID: 99, pid: 99, app: "Zed", bundleID: "dev.zed.Zed", title: "elvish-app — main.swift", x: 0, y: 0, width: 1200, height: 800, isFrontmost: true),
+        ]
+        #expect(throws: WindowManagerError.self) {
+            _ = try WindowManager.selectWindow(from: windowsWithZed, selector: WindowSelector(app: "Elvish"), allowTitleMatch: false)
+        }
+        let fallback = try? WindowManager.selectWindow(from: windowsWithZed, selector: WindowSelector(app: "Elvish"), allowTitleMatch: true)
+        #expect(fallback?.windowID == 99)
+    }
+
     @Test("Falls back to frontmost window when selector is empty")
     func selectsFrontmost() throws {
         let win = try WindowManager.selectWindow(from: sampleWindows, selector: WindowSelector())

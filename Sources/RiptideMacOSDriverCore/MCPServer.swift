@@ -46,10 +46,19 @@ public struct LiveMacOSBackend: DriverBackend {
         let windows = WindowManager.listWindows()
         let window: WindowInfo
         do {
-            window = try WindowManager.selectWindow(from: windows, selector: selector)
+            // Avoid matching unrelated IDE window titles (e.g. "elvish" in Zed) before trying to launch the real app.
+            window = try WindowManager.selectWindow(
+                from: windows,
+                selector: selector,
+                allowTitleMatch: selector.app == nil
+            )
         } catch WindowManagerError.windowNotFound where selector.app != nil {
-            // Auto-launch target app when --target-app is not open yet.
-            window = try await WindowManager.launchAndWaitForWindow(appQuery: selector.app!)
+            do {
+                window = try await WindowManager.launchAndWaitForWindow(appQuery: selector.app!)
+            } catch {
+                // Fall back to title match if the query actually referred to a specific window title.
+                window = try WindowManager.selectWindow(from: WindowManager.listWindows(), selector: selector, allowTitleMatch: true)
+            }
         }
         let png = try await ScreenCapture.captureWindowPNG(window: window)
         let ax = includeAXT ? AXTreeExtractor.extract(for: window) : nil
@@ -73,7 +82,7 @@ public struct LiveMacOSBackend: DriverBackend {
 /// and standalone MCP hosts such as Antigravity, Claude Code, Gemini CLI, and Cursor.
 public actor MCPServer {
     public static let serverName = "riptide-macos-driver"
-    public static let serverVersion = "0.2.1"
+    public static let serverVersion = "0.2.2"
     public static let defaultProtocolVersion = "2025-03-26"
 
     private let backend: any DriverBackend

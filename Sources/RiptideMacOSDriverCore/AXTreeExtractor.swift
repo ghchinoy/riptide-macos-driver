@@ -125,9 +125,14 @@ public enum AXTreeExtractor {
         let appElement = AXUIElementCreateApplication(window.pid)
 
         // Wake lazy macOS accessibility bridges used by Flutter, WKWebView/Wails,
-        // Electron, and Chromium windows.
+        // Electron, and Chromium windows. Give async bridges a brief settle window
+        // only on the first activation so Turn 1 receives the full tree.
+        let alreadyEnhanced = copyBool(appElement, "AXEnhancedUserInterface") == true
         AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        if !alreadyEnhanced {
+            usleep(120_000)
+        }
 
         var roleRef: CFTypeRef?
         let probeErr = AXUIElementCopyAttributeValue(appElement, kAXRoleAttribute as CFString, &roleRef)
