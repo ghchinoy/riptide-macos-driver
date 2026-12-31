@@ -7,6 +7,7 @@ Native Swift 6 macOS desktop driver speaking the **Model Context Protocol (MCP)*
 - **Zero external dependencies:** Pure Apple frameworks (`ScreenCaptureKit`, `ApplicationServices` / `AXUIElement`, `CoreGraphics` / `CGEvent`, `AppKit`, `ImageIO`).
 - **Logical 1:1 window capture:** Captures the target window via `SCScreenshotManager.captureImage` at logical point dimensions (`WindowInfo.width x WindowInfo.height`), avoiding Retina 2× coordinate drift.
 - **Window-pinned `capture_id`:** `observe_window` returns a monotonic `capture_id` (`mac-cap-N`) alongside PNG `ImageContent` and a bounded `AXUIElement` tree; `act_window` pins actions to that window and translates local pixel coordinates to global screen coordinates.
+- **LaunchServices Aqua Agent + `mcp` stdio relay (`v0.2.0`):** When spawned inside terminals/servers that sit behind `/usr/bin/login` or lack local TCC trust (such as Rex Server, tmux, or SSH), `riptide-macos-driver mcp` automatically launches `RiptideMacOSDriver.app` via macOS LaunchServices (`open -g -n`) and bridges JSON-RPC `stdio` over a `0600` Unix domain socket — so macOS TCC grants bind cleanly once to `/Applications/RiptideMacOSDriver.app`.
 - **Focus-loss safety guard & native AX fallback:** Verifies the target PID is alive, auto-launches `--target-app` when needed, raises the target window (`AXFrontmost`/`AXRaise`), and falls back to native `AXPress` when `CGEvent` Post Event access is missing.
 - **`.app` bundle packaging:** `make bundle` packages `dist/RiptideMacOSDriver.app` (`com.ghchinoy.riptide-macos-driver`, `LSUIElement=true`) so macOS Accessibility, Post Event, and Screen Recording TCC grants bind cleanly.
 
@@ -55,9 +56,10 @@ riptide-macos-driver setup
 ```
 
 ### Common macOS Gotchas
-- **Responsible Parent App:** When `riptide` spawns `riptide-macos-driver` as a child `stdio` process inside your terminal (e.g. **Rex** `/Applications/Rex.app`, **iTerm2**, **Terminal**, **Cursor**), macOS checks TCC against that **parent GUI `.app`**, not just the child binary. `doctor` prints the exact `.app` path to add via **`+`** in **System Settings → Privacy & Security → Accessibility** and **Screen & System Audio Recording**.
-- **`Accessibility: GRANTED` yet `Post Event: MISSING`:** macOS frequently caches an older `Post Event` refusal inside a running terminal session. Fully quit (`Cmd+Q`) and reopen your terminal app once after enabling Accessibility, then re-verify with `riptide-macos-driver doctor`.
-- **Ad-Hoc Signing CDHash Churn:** Ad-hoc signed binaries (`codesign --sign -`) generate a new CDHash every rebuild. Use `SIGN_IDENTITY=auto` with a stable local/Apple cert or grant TCC to your terminal app.
+- **Terminal / `Rex Server` behind `/usr/bin/login`:** When installed via Homebrew (`brew install --cask ghchinoy/tap/riptide-macos-driver`), `riptide-macos-driver mcp`, `doctor`, and `setup` automatically launch and bridge to `/Applications/RiptideMacOSDriver.app` via macOS LaunchServices, completely bypassing `/usr/bin/login` and terminal-parent TCC fragmentation. Grant **Accessibility** and **Screen & System Audio Recording** once to **`/Applications/RiptideMacOSDriver.app`**.
+- **Direct mode (`--direct`):** Pass `--direct` (or `RIPTIDE_MACOS_DRIVER_DIRECT=1`) to `doctor`, `setup`, or `mcp` to bypass the Aqua agent bridge and inspect or run in the calling terminal's own TCC context.
+- **`Accessibility: GRANTED` yet `Post Event: MISSING`:** macOS frequently caches an older `Post Event` refusal inside a running session. Run `riptide-macos-driver agent stop` once after enabling Accessibility, then re-verify with `riptide-macos-driver doctor`.
+- **Ad-Hoc Signing CDHash Churn:** Ad-hoc signed binaries (`codesign --sign -`) generate a new CDHash every rebuild. Use `SIGN_IDENTITY=auto` with a stable local/Apple cert (release builds are signed with `Developer ID Application`).
 
 ## Using with Riptide
 
